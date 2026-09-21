@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Talking Flower Voice Assistant — press a button, talk, get a response."""
 
+import base64
+import io
+import json
 import os
 import queue
 import random
@@ -27,11 +30,18 @@ ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "")
 ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_v3")
 ELEVENLABS_STT_MODEL = os.getenv("ELEVENLABS_STT_MODEL", "scribe_v1")
 
+SIXTYDB_API_KEY = os.getenv("SIXTYDB_API_KEY", "")
+SIXTYDB_VOICE_ID = os.getenv("SIXTYDB_VOICE_ID", "fbb75ed2-975a-40c7-9e06-38e30524a9a1")
+SIXTYDB_TTS_METHOD = os.getenv("SIXTYDB_TTS_METHOD", "rest")  # "rest", "stream", "websocket"
+SIXTYDB_WS_URL = os.getenv("SIXTYDB_WS_URL", "ws://api.60db.ai/ws/tts")
+SIXTYDB_WS_SAMPLE_RATE = int(os.getenv("SIXTYDB_WS_SAMPLE_RATE", "24000"))  # 8000/16000/24000/48000
+
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_TRANSCRIBE_MODEL = os.getenv("OPENAI_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
 OPENAI_TRANSCRIBE_LANGUAGE = os.getenv("OPENAI_TRANSCRIBE_LANGUAGE", "en")
 
 STT_PROVIDER = os.getenv("STT_PROVIDER", "elevenlabs")
+TTS_PROVIDER = os.getenv("TTS_PROVIDER", "elevenlabs")  # "elevenlabs" or "60db"
 SAMPLE_RATE = int(os.getenv("SAMPLE_RATE", "16000"))
 INPUT_DEVICE_HINT = os.getenv("INPUT_DEVICE_HINT", "USB")
 OUTPUT_DEVICE_HINT = os.getenv("OUTPUT_DEVICE_HINT", "USB")
@@ -60,7 +70,7 @@ INDICATORS_DIR = Path(os.getenv("INDICATORS_DIR", str(Path.home() / ".picoclaw/w
 INPUT_FALLBACK_RATES = [16000, 48000, 44100, 32000, 8000]
 
 # Serializes all audio output so idle chatter, quips, indicators, and replies
-# never overlap or trigger concurrent ElevenLabs calls.
+# never overlap or trigger concurrent TTS calls.
 _audio_lock = threading.Lock()
 
 
@@ -69,14 +79,26 @@ _audio_lock = threading.Lock()
 def validate_config():
     """Fail fast on missing/invalid config rather than mid-conversation."""
     errors = []
-    if not ELEVENLABS_API_KEY:
-        errors.append("ELEVENLABS_API_KEY is not set")
-    if not ELEVENLABS_VOICE_ID:
-        errors.append("ELEVENLABS_VOICE_ID is not set")
     if STT_PROVIDER not in ("elevenlabs", "openai"):
         errors.append(f"STT_PROVIDER must be 'elevenlabs' or 'openai', got {STT_PROVIDER!r}")
+    if STT_PROVIDER == "elevenlabs" and not ELEVENLABS_API_KEY:
+        errors.append("STT_PROVIDER=elevenlabs but ELEVENLABS_API_KEY is not set")
     if STT_PROVIDER == "openai" and not OPENAI_API_KEY:
         errors.append("STT_PROVIDER=openai but OPENAI_API_KEY is not set")
+    if TTS_PROVIDER not in ("elevenlabs", "60db"):
+        errors.append(f"TTS_PROVIDER must be 'elevenlabs' or '60db', got {TTS_PROVIDER!r}")
+    if TTS_PROVIDER == "elevenlabs":
+        if not ELEVENLABS_API_KEY:
+            errors.append("TTS_PROVIDER=elevenlabs but ELEVENLABS_API_KEY is not set")
+        if not ELEVENLABS_VOICE_ID:
+            errors.append("TTS_PROVIDER=elevenlabs but ELEVENLABS_VOICE_ID is not set")
+    if TTS_PROVIDER == "60db":
+        if not SIXTYDB_API_KEY:
+            errors.append("TTS_PROVIDER=60db but SIXTYDB_API_KEY is not set")
+        if SIXTYDB_TTS_METHOD not in ("rest", "stream", "websocket"):
+            errors.append(f"SIXTYDB_TTS_METHOD must be 'rest', 'stream' or 'websocket', got {SIXTYDB_TTS_METHOD!r}")
+        if SIXTYDB_TTS_METHOD == "websocket" and SIXTYDB_WS_SAMPLE_RATE not in (8000, 16000, 24000, 48000):
+            errors.append(f"SIXTYDB_WS_SAMPLE_RATE must be 8000/16000/24000/48000, got {SIXTYDB_WS_SAMPLE_RATE}")
     if errors:
         print("Configuration errors:", file=sys.stderr)
         for e in errors:
@@ -330,7 +352,7 @@ def split_sentences(text):
     return chunks if chunks else [text.strip()]
 
 
-def tts_chunk(text):
+def tts_chunk_elevenlabs(text):
     r = requests.post(
         f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}",
         headers={
@@ -348,6 +370,162 @@ def tts_chunk(text):
     if not r.ok:
         raise RuntimeError(f"ElevenLabs TTS: {r.status_code} {r.text}")
     return r.content
+
+
+# --- 60db TTS (https://api.60db.ai) ---
+
+SIXTYDB_TTS_URL = "https://api.60db.ai/tts-synthesize"
+SIXTYDB_STREAM_URL = "https://api.60db.ai/tts-stream"
+
+# ElevenLabs v3 audio tags like [gasps] are spoken literally by 60db — strip them.
+_AUDIO_TAG_RE = re.compile(r"\[[^\]]*\]")
+
+
+def _sixtydb_clean(text):
+    cleaned = _AUDIO_TAG_RE.sub(" ", text)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def tts_chunk_sixtydb_rest(text):
+    """POST /tts-synthesize — full audio as base64 MP3 in a single JSON response."""
+    r = requests.post(
+        SIXTYDB_TTS_URL,
+        headers={
+            "Authorization": f"Bearer {SIXTYDB_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json={"text": _sixtydb_clean(text), "voice_id": SIXTYDB_VOICE_ID, "output_format": "mp3"},
+        timeout=120,
+    )
+    if not r.ok:
+        raise RuntimeError(f"60db TTS: {r.status_code} {r.text}")
+    data = r.json()
+    if not data.get("success") or not data.get("audio_base64"):
+        raise RuntimeError(f"60db TTS error: {data.get('message', 'no audio in response')}")
+    return "mp3", base64.b64decode(data["audio_base64"])
+
+
+def tts_chunk_sixtydb_stream(text):
+    """POST /tts-stream — NDJSON lines of base64 MP3 chunks, concatenated."""
+    audio = bytearray()
+    with requests.post(
+        SIXTYDB_STREAM_URL,
+        headers={
+            "Authorization": f"Bearer {SIXTYDB_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json={"text": _sixtydb_clean(text), "voice_id": SIXTYDB_VOICE_ID},
+        stream=True,
+        timeout=120,
+    ) as r:
+        if not r.ok:
+            raise RuntimeError(f"60db TTS stream: {r.status_code} {r.text}")
+        for line in r.iter_lines(decode_unicode=True):
+            if not line:
+                continue
+            msg = json.loads(line)
+            kind = msg.get("type")
+            if kind == "chunk":
+                audio += base64.b64decode(msg["result"]["audioContent"])
+            elif kind == "error":
+                raise RuntimeError(f"60db TTS stream error: {msg.get('message')}")
+            elif kind == "complete":
+                break
+    if not audio:
+        raise RuntimeError("60db TTS stream: no audio chunks received")
+    return "mp3", bytes(audio)
+
+
+def _ws_expect(ws, key):
+    """Read websocket messages until one contains `key`; raise on server error."""
+    while True:
+        msg = json.loads(ws.recv())
+        if key in msg:
+            return msg
+        if "error" in msg:
+            raise RuntimeError(f"60db TTS websocket error: {msg['error'].get('message', msg['error'])}")
+
+
+def pcm_to_wav(pcm, rate):
+    """Wrap raw 16-bit mono little-endian PCM in a WAV container."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+
+def tts_chunk_sixtydb_websocket(text):
+    """ws /ws/tts — real-time synthesis, returns LINEAR16 audio wrapped as WAV.
+
+    Flow: connect (apiKey in query) → connection_established → create_context →
+    context_created → send_text → flush_context → audio_chunk* → flush_completed.
+    """
+    try:
+        import websocket  # from the websocket-client package
+    except ImportError:
+        raise RuntimeError(
+            "SIXTYDB_TTS_METHOD=websocket requires the 'websocket-client' package "
+            "(pip install websocket-client)"
+        )
+
+    context_id = f"talking-flower-{int(time.time() * 1000)}"
+    ws = websocket.create_connection(
+        f"{SIXTYDB_WS_URL}?apiKey={SIXTYDB_API_KEY}", timeout=120
+    )
+    try:
+        _ws_expect(ws, "connection_established")
+        ws.send(json.dumps({"create_context": {
+            "context_id": context_id,
+            "voice_id": SIXTYDB_VOICE_ID,
+            "audio_config": {
+                "audio_encoding": "LINEAR16",
+                "sample_rate_hertz": SIXTYDB_WS_SAMPLE_RATE,
+            },
+        }}))
+        _ws_expect(ws, "context_created")
+        ws.send(json.dumps({"send_text": {"context_id": context_id, "text": _sixtydb_clean(text)}}))
+        ws.send(json.dumps({"flush_context": {"context_id": context_id}}))
+
+        audio = bytearray()
+        while True:
+            msg = json.loads(ws.recv())
+            if "audio_chunk" in msg:
+                audio += base64.b64decode(msg["audio_chunk"]["audioContent"])
+            elif "flush_completed" in msg:
+                break
+            elif "error" in msg:
+                raise RuntimeError(f"60db TTS websocket error: {msg['error'].get('message', msg['error'])}")
+        if not audio:
+            raise RuntimeError("60db TTS websocket: no audio chunks received")
+
+        try:
+            ws.send(json.dumps({"close_context": {"context_id": context_id}}))
+        except Exception:
+            pass  # server may already be closing; audio is complete
+        return "wav", pcm_to_wav(bytes(audio), SIXTYDB_WS_SAMPLE_RATE)
+    finally:
+        try:
+            ws.close()
+        except Exception:
+            pass
+
+
+def tts_chunk(text):
+    """Synthesize text via the configured TTS provider.
+
+    Returns (extension, audio_bytes) — 'mp3' or 'wav' — so playback works
+    uniformly through play_audio_file().
+    """
+    if TTS_PROVIDER == "60db":
+        if SIXTYDB_TTS_METHOD == "stream":
+            return tts_chunk_sixtydb_stream(text)
+        if SIXTYDB_TTS_METHOD == "websocket":
+            return tts_chunk_sixtydb_websocket(text)
+        return tts_chunk_sixtydb_rest(text)
+    return "mp3", tts_chunk_elevenlabs(text)
 
 
 def play_audio_file(path):
@@ -370,10 +548,11 @@ def speak_and_play(text):
         chunks = split_sentences(text)
 
         if len(chunks) == 1:
-            mp3_data = tts_chunk(chunks[0])
-            with open("response_0.mp3", "wb") as f:
-                f.write(mp3_data)
-            play_audio_file("response_0.mp3")
+            ext, audio_data = tts_chunk(chunks[0])
+            path = f"response_0{ext}"
+            with open(path, "wb") as f:
+                f.write(audio_data)
+            play_audio_file(path)
             return
 
         audio_queue = queue.Queue()
@@ -382,10 +561,10 @@ def speak_and_play(text):
         def generate_worker():
             for i, chunk in enumerate(chunks):
                 try:
-                    mp3_data = tts_chunk(chunk)
-                    path = f"response_{i}.mp3"
+                    ext, audio_data = tts_chunk(chunk)
+                    path = f"response_{i}{ext}"
                     with open(path, "wb") as f:
-                        f.write(mp3_data)
+                        f.write(audio_data)
                     audio_queue.put(path)
                 except Exception as e:
                     print(f"\n  TTS error on chunk {i}: {e}", flush=True)
@@ -404,10 +583,11 @@ def speak_and_play(text):
 def speak(text):
     """Convenience: TTS and play a single string."""
     with _audio_lock:
-        mp3_data = tts_chunk(text)
-        with open("speak_tmp.mp3", "wb") as f:
-            f.write(mp3_data)
-        play_audio_file("speak_tmp.mp3")
+        ext, audio_data = tts_chunk(text)
+        path = f"speak_tmp{ext}"
+        with open(path, "wb") as f:
+            f.write(audio_data)
+        play_audio_file(path)
 
 
 # --- Idle Chatter ---
@@ -714,7 +894,10 @@ def main():
     print(f"Output: {OUTPUT_DEVICE}")
     print(f"Model:  {PICOCLAW_MODEL}")
     print(f"STT:    {STT_PROVIDER} ({ELEVENLABS_STT_MODEL if STT_PROVIDER == 'elevenlabs' else OPENAI_TRANSCRIBE_MODEL})")
-    print(f"TTS:    {ELEVENLABS_MODEL_ID}")
+    if TTS_PROVIDER == "60db":
+        print(f"TTS:    60db ({SIXTYDB_TTS_METHOD})")
+    else:
+        print(f"TTS:    elevenlabs ({ELEVENLABS_MODEL_ID})")
     print()
 
     if INPUT_MODE == "gpio":

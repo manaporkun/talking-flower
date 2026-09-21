@@ -3,3 +3,4 @@ sounddevice>=0.4.6,<1.0
 requests>=2.31,<3.0
 python-dotenv>=1.0,<2.0
 gpiozero>=2.0,<3.0
+websocket-client>=1.7,<2.0  # only needed for SIXTYDB_TTS_METHOD=websocket

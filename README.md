@@ -53,7 +53,7 @@ Button press → Record audio → Speech-to-Text → LLM → Text-to-Speech → 
 1. Press the physical button — recording starts and auto-stops when you stop speaking (RMS-based VAD).
 2. Audio goes to ElevenLabs Scribe for transcription.
 3. The transcript goes to an LLM via [PicoClaw](https://github.com/sipeed/picoclaw), which handles the character persona and tool access.
-4. The response is synthesized with ElevenLabs v3 (with audio tags like `[gasps]`, `[whispers]`, `[excited]`).
+4. The response is synthesized with ElevenLabs v3 (with audio tags like `[gasps]`, `[whispers]`, `[excited]`) — or [60db](https://60db.ai)'s voice API via `TTS_PROVIDER=60db`, with `rest`, `stream`, and `websocket` methods.
 5. Sentences play through the toy's speaker as they generate — the first one starts while the rest are still synthesizing.
 
 The character is **Flowey**: a sassy, opinionated little flower with a diva streak. It gasps at everything, gets jealous of Alexa, guilt-trips you when ignored, and makes flower puns. Conversation history persists across reboots — Flowey remembers what you told it yesterday.
