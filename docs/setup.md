@@ -5,7 +5,7 @@
 - Raspberry Pi Zero 2 W (or any Pi with GPIO)
 - MAX98357A I2S amplifier connected to a speaker
 - [PicoClaw](https://github.com/sipeed/picoclaw) installed
-- ElevenLabs API key ([elevenlabs.io](https://elevenlabs.io))
+- ElevenLabs API key ([elevenlabs.io](https://elevenlabs.io)) — or a [60db](https://60db.ai) API key if using `TTS_PROVIDER=60db`
 
 ## Install
 
@@ -81,12 +81,20 @@ All config in `voice-assistant/.env`:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `STT_PROVIDER` | `elevenlabs` | `elevenlabs` or `openai` |
-| `ELEVENLABS_MODEL_ID` | `eleven_v3` | TTS model |
+| `TTS_PROVIDER` | `elevenlabs` | `elevenlabs` or `60db` |
+| `ELEVENLABS_MODEL_ID` | `eleven_v3` | TTS model (ElevenLabs) |
+| `SIXTYDB_TTS_METHOD` | `rest` | 60db TTS API: `rest`, `stream`, or `websocket` |
+| `SIXTYDB_VOICE_ID` | 60db default voice | 60db voice (browse voices in the 60db app) |
 | `PICOCLAW_MODEL` | `kimi-turbo` | LLM model |
 | `INPUT_MODE` | `auto` | `gpio`, `keyboard`, or `auto` |
 | `GPIO_BUTTON_PIN` | `17` | GPIO pin for the button |
 | `SILENCE_DURATION` | `1.5` | Seconds of silence before auto-stop |
 | `IDLE_CHATTER` | `1` | Enable random idle comments |
 | `STARTUP_MESSAGE` | | What Flowey says on boot |
+
+TTS is provider-switchable, mirroring `STT_PROVIDER`. With `TTS_PROVIDER=60db`, text is
+synthesized through [60db](https://60db.ai)'s voice API (`/tts-synthesize`, `/tts-stream`,
+or the `/ws/tts` WebSocket — see `SIXTYDB_TTS_METHOD`). ElevenLabs v3 audio tags such as
+`[gasps]` are automatically stripped for 60db, which would otherwise speak them literally.
 
 See `.env.example` for the full list.
