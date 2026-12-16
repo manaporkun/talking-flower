@@ -5,6 +5,7 @@ import os
 import queue
 import random
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -62,6 +63,43 @@ INPUT_FALLBACK_RATES = [16000, 48000, 44100, 32000, 8000]
 # Serializes all audio output so idle chatter, quips, indicators, and replies
 # never overlap or trigger concurrent ElevenLabs calls.
 _audio_lock = threading.Lock()
+# Serializes USB microphone access so rapid double-holds never open two
+# concurrent sounddevice.InputStream instances.
+_mic_lock = threading.Lock()
+
+PROCESS_KILL_TIMEOUT = 0.15
+
+
+def _safe_remove(path):
+    """Delete a temporary file if it exists, ignoring missing-file errors."""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _terminate_process(proc, timeout=PROCESS_KILL_TIMEOUT):
+    """Terminate a Popen child with SIGTERM, escalating to SIGKILL after timeout, and reap it."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+        else:
+            proc.wait()
+    except OSError:
+        pass
 
 
 # --- Config validation ---
@@ -281,16 +319,54 @@ def transcribe(wav_path):
 
 # --- LLM ---
 
-def ask_picoclaw(message, session=None):
-    result = subprocess.run(
+def ask_picoclaw(message, session=None, cancel_event=None):
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+
+    proc = subprocess.Popen(
         [PICOCLAW_BIN, "agent", "-m", message,
          "--model", PICOCLAW_MODEL, "-s", session or PICOCLAW_SESSION],
-        capture_output=True, text=True, timeout=120,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    if result.returncode != 0:
-        err = (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
+    deadline = time.monotonic() + 120
+    stdout = ""
+    stderr = ""
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_process(proc)
+                try:
+                    proc.communicate(timeout=0.1)
+                except Exception:
+                    pass
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_process(proc)
+                try:
+                    proc.communicate(timeout=0.1)
+                except Exception:
+                    pass
+                raise subprocess.TimeoutExpired(proc.args, 120)
+            try:
+                stdout, stderr = proc.communicate(timeout=min(0.05, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if proc.poll() is None:
+            _terminate_process(proc)
+        else:
+            proc.wait()
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+
+    if proc.returncode != 0:
+        err = (stderr or stdout).strip() or f"exit {proc.returncode}"
         raise RuntimeError(f"picoclaw failed: {err}")
-    output = result.stdout + result.stderr
+    output = stdout + stderr
     lines = output.split("\n")
     collecting = False
     response_lines = []
@@ -350,64 +426,248 @@ def tts_chunk(text):
     return r.content
 
 
-def play_audio_file(path):
-    if shutil.which("mpg123") and path.endswith(".mp3"):
-        subprocess.run(["mpg123", "-q", "-a", OUTPUT_DEVICE, path])
-    elif shutil.which("aplay"):
-        wav_path = path.replace(".mp3", ".wav")
-        if path.endswith(".mp3") and shutil.which("ffmpeg"):
-            subprocess.run(["ffmpeg", "-y", "-i", path, wav_path],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            path = wav_path
-        subprocess.run(["aplay", "-D", OUTPUT_DEVICE, path],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    elif shutil.which("ffplay"):
-        subprocess.run(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path])
+class AudioPlayer:
+    """Cancellable subprocess.Popen playback controller with per-utterance cancel flags."""
+
+    def __init__(self, kill_timeout=PROCESS_KILL_TIMEOUT):
+        self._state_lock = threading.Lock()
+        self._proc = None
+        self._cancel_event = None
+        self._utterance_active = False
+        self._kill_timeout = kill_timeout
+
+    @property
+    def is_playing(self):
+        with self._state_lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return True
+            if (
+                self._utterance_active
+                and self._cancel_event is not None
+                and not self._cancel_event.is_set()
+            ):
+                return True
+            return False
+
+    def begin_utterance(self, cancel_event=None):
+        """Start tracking a new utterance and return its cancel event."""
+        ev = cancel_event if cancel_event is not None else threading.Event()
+        with self._state_lock:
+            self._cancel_event = ev
+            self._utterance_active = True
+        return ev
+
+    def end_utterance(self, cancel_event):
+        """Mark the tracked utterance finished if it is still the active one."""
+        with self._state_lock:
+            if self._cancel_event is cancel_event:
+                self._utterance_active = False
+
+    def stop(self):
+        """Set the active cancel flag and terminate any running playback process."""
+        with self._state_lock:
+            was_active = (
+                (self._proc is not None and self._proc.poll() is None)
+                or (
+                    self._utterance_active
+                    and self._cancel_event is not None
+                    and not self._cancel_event.is_set()
+                )
+            )
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            proc = self._proc
+        if proc is not None:
+            _terminate_process(proc, timeout=self._kill_timeout)
+        return was_active
+
+    def _run_cancellable(self, cmd, cancel_event, **popen_kwargs):
+        with self._state_lock:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            self._proc = proc
+        try:
+            proc.wait()
+        finally:
+            if proc.poll() is None:
+                _terminate_process(proc, timeout=self._kill_timeout)
+            else:
+                proc.wait()
+            with self._state_lock:
+                if self._proc is proc:
+                    self._proc = None
+        return not (cancel_event is not None and cancel_event.is_set())
+
+    def _play_with_cancel(self, path, cancel_event):
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        if shutil.which("mpg123") and path.endswith(".mp3"):
+            return self._run_cancellable(
+                ["mpg123", "-q", "-a", OUTPUT_DEVICE, path], cancel_event
+            )
+        elif shutil.which("aplay"):
+            wav_created = False
+            wav_path = path.replace(".mp3", ".wav")
+            if path.endswith(".mp3") and shutil.which("ffmpeg"):
+                ok = self._run_cancellable(
+                    ["ffmpeg", "-y", "-i", path, wav_path],
+                    cancel_event,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                wav_created = True
+                if not ok:
+                    _safe_remove(wav_path)
+                    return False
+                path = wav_path
+            ok = self._run_cancellable(
+                ["aplay", "-D", OUTPUT_DEVICE, path],
+                cancel_event,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if wav_created and not ok:
+                _safe_remove(wav_path)
+            return ok
+        elif shutil.which("ffplay"):
+            return self._run_cancellable(
+                ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path],
+                cancel_event,
+            )
+        return False
+
+    def play(self, path, cancel_event=None):
+        """Play an audio file via subprocess.Popen; returns False if cancelled."""
+        if cancel_event is not None:
+            return self._play_with_cancel(path, cancel_event)
+        ev = self.begin_utterance()
+        try:
+            return self._play_with_cancel(path, ev)
+        finally:
+            self.end_utterance(ev)
 
 
-def speak_and_play(text):
+audio_player = AudioPlayer()
+
+
+def play_audio_file(path, cancel_event=None):
+    return audio_player.play(path, cancel_event=cancel_event)
+
+
+def _drain_and_delete(audio_queue):
+    """Drain any remaining queued audio file paths and delete them from disk."""
+    while True:
+        try:
+            leftover = audio_queue.get_nowait()
+        except queue.Empty:
+            break
+        _safe_remove(leftover)
+
+
+def speak_and_play(text, cancel_event=None):
+    if cancel_event is not None and cancel_event.is_set():
+        return
     with _audio_lock:
-        chunks = split_sentences(text)
-
-        if len(chunks) == 1:
-            mp3_data = tts_chunk(chunks[0])
-            with open("response_0.mp3", "wb") as f:
-                f.write(mp3_data)
-            play_audio_file("response_0.mp3")
+        if cancel_event is not None and cancel_event.is_set():
             return
+        ev = audio_player.begin_utterance(cancel_event)
+        try:
+            chunks = split_sentences(text)
 
-        audio_queue = queue.Queue()
-        gen_done = threading.Event()
+            if len(chunks) == 1:
+                if ev.is_set():
+                    return
+                mp3_data = tts_chunk(chunks[0])
+                if ev.is_set():
+                    return
+                with open("response_0.mp3", "wb") as f:
+                    f.write(mp3_data)
+                if ev.is_set():
+                    _safe_remove("response_0.mp3")
+                    return
+                played = play_audio_file("response_0.mp3", cancel_event=ev)
+                if not played or ev.is_set():
+                    _safe_remove("response_0.mp3")
+                return
 
-        def generate_worker():
-            for i, chunk in enumerate(chunks):
+            audio_queue = queue.Queue()
+            gen_done = threading.Event()
+
+            def generate_worker():
                 try:
-                    mp3_data = tts_chunk(chunk)
-                    path = f"response_{i}.mp3"
-                    with open(path, "wb") as f:
-                        f.write(mp3_data)
-                    audio_queue.put(path)
-                except Exception as e:
-                    print(f"\n  TTS error on chunk {i}: {e}", flush=True)
-            gen_done.set()
+                    for i, chunk in enumerate(chunks):
+                        if ev.is_set():
+                            break
+                        try:
+                            mp3_data = tts_chunk(chunk)
+                            if ev.is_set():
+                                break
+                            path = f"response_{i}.mp3"
+                            with open(path, "wb") as f:
+                                f.write(mp3_data)
+                            if ev.is_set():
+                                _safe_remove(path)
+                                break
+                            audio_queue.put(path)
+                            if ev.is_set():
+                                _drain_and_delete(audio_queue)
+                                break
+                        except Exception as e:
+                            if ev.is_set():
+                                break
+                            print(f"\n  TTS error on chunk {i}: {e}", flush=True)
+                finally:
+                    gen_done.set()
 
-        threading.Thread(target=generate_worker, daemon=True).start()
+            threading.Thread(target=generate_worker, daemon=True).start()
 
-        while True:
             try:
-                play_audio_file(audio_queue.get(timeout=0.1))
-            except queue.Empty:
-                if gen_done.is_set() and audio_queue.empty():
-                    break
+                while not ev.is_set():
+                    try:
+                        path = audio_queue.get(timeout=0.1)
+                    except queue.Empty:
+                        if gen_done.is_set() and audio_queue.empty():
+                            break
+                        continue
+                    if ev.is_set():
+                        _safe_remove(path)
+                        break
+                    played = play_audio_file(path, cancel_event=ev)
+                    if not played or ev.is_set():
+                        _safe_remove(path)
+                        break
+            finally:
+                if ev.is_set():
+                    _drain_and_delete(audio_queue)
+        finally:
+            audio_player.end_utterance(ev)
 
 
-def speak(text):
+def speak(text, cancel_event=None):
     """Convenience: TTS and play a single string."""
+    if cancel_event is not None and cancel_event.is_set():
+        return
     with _audio_lock:
-        mp3_data = tts_chunk(text)
-        with open("speak_tmp.mp3", "wb") as f:
-            f.write(mp3_data)
-        play_audio_file("speak_tmp.mp3")
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        ev = audio_player.begin_utterance(cancel_event)
+        try:
+            if ev.is_set():
+                return
+            mp3_data = tts_chunk(text)
+            if ev.is_set():
+                return
+            with open("speak_tmp.mp3", "wb") as f:
+                f.write(mp3_data)
+            if ev.is_set():
+                _safe_remove("speak_tmp.mp3")
+                return
+            played = play_audio_file("speak_tmp.mp3", cancel_event=ev)
+            if not played or ev.is_set():
+                _safe_remove("speak_tmp.mp3")
+        finally:
+            audio_player.end_utterance(ev)
 
 
 # --- Idle Chatter ---
@@ -433,11 +693,17 @@ def get_time_greeting():
 class IdleChatterTimer:
     """Speaks random lines when idle. Resets on any interaction."""
 
-    def __init__(self, speak_fn):
+    def __init__(self, speak_fn, player=None):
         self._speak = speak_fn
+        self._player = player if player is not None else audio_player
         self._stop = threading.Event()
         self._reset = threading.Event()
+        self._speaking = threading.Event()
         self._thread = None
+
+    @property
+    def is_speaking(self):
+        return self._speaking.is_set()
 
     def start(self):
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -445,9 +711,13 @@ class IdleChatterTimer:
 
     def reset(self):
         self._reset.set()
+        if self._speaking.is_set():
+            self._player.stop()
 
     def stop(self):
         self._stop.set()
+        if self._speaking.is_set():
+            self._player.stop()
 
     def _loop(self):
         import random
@@ -464,11 +734,14 @@ class IdleChatterTimer:
             else:
                 # Timer expired without reset — say something
                 line = get_idle_line()
-                if line:
+                if line and not self._stop.is_set() and not self._reset.is_set():
+                    self._speaking.set()
                     try:
                         self._speak(line)
                     except Exception as e:
                         print(f"Idle chatter error: {e}", flush=True)
+                    finally:
+                        self._speaking.clear()
 
 
 # --- Button Sounds ---
@@ -492,9 +765,23 @@ def play_indicator(name):
 
 # --- Conversation Turn ---
 
-def handle_turn(dev_idx, rate, session=None, stop_check=None):
+def handle_turn(dev_idx, rate, session=None, stop_check=None, cancel_event=None):
     """One full conversation turn: record → transcribe → LLM → speak."""
-    audio, actual_rate = record_until_silence(dev_idx, rate, stop_check=stop_check)
+    if cancel_event is not None and cancel_event.is_set():
+        return
+
+    def _should_stop():
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        return bool(stop_check()) if stop_check is not None else False
+
+    with _mic_lock:
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        audio, actual_rate = record_until_silence(dev_idx, rate, stop_check=_should_stop)
+
+    if cancel_event is not None and cancel_event.is_set():
+        return
 
     if audio.size == 0:
         print(" No audio captured.")
@@ -515,11 +802,16 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
         audio = resample(audio, actual_rate, SAMPLE_RATE)
     save_wav("last_input.wav", audio, SAMPLE_RATE)
 
+    if cancel_event is not None and cancel_event.is_set():
+        return
+
     print(" Transcribing...", end=" ", flush=True)
     try:
         text = transcribe("last_input.wav")
     except Exception as e:
         print(f"error: {e}")
+        return
+    if cancel_event is not None and cancel_event.is_set():
         return
     print(f'You: "{text}"')
 
@@ -529,9 +821,12 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
 
     print(" Thinking...", end=" ", flush=True)
     try:
-        reply = ask_picoclaw(text, session=session)
+        reply = ask_picoclaw(text, session=session, cancel_event=cancel_event)
     except Exception as e:
         print(f"error: {e}")
+        return
+    if cancel_event is not None and cancel_event.is_set():
+        print(" Cancelled.")
         return
     print(f'Flowey: "{reply}"')
 
@@ -541,9 +836,74 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
 
     print(" Speaking...", flush=True)
     try:
-        speak_and_play(reply)
+        speak_and_play(reply, cancel_event=cancel_event)
     except Exception as e:
         print(f" TTS error: {e}")
+
+
+class TurnWorker:
+    """Runs conversation turns on a cancellable background thread."""
+
+    def __init__(self, player=None):
+        self._player = player if player is not None else audio_player
+        self._lock = threading.Lock()
+        self._thread = None
+        self._cancel_event = None
+
+    @property
+    def is_active(self):
+        with self._lock:
+            return (
+                self._thread is not None
+                and self._thread.is_alive()
+                and self._cancel_event is not None
+                and not self._cancel_event.is_set()
+            )
+
+    def cancel(self):
+        """Cancel any active turn and stop active audio playback."""
+        with self._lock:
+            was_active = (
+                self._thread is not None
+                and self._thread.is_alive()
+                and self._cancel_event is not None
+                and not self._cancel_event.is_set()
+            )
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+        stopped_audio = self._player.stop()
+        return was_active or stopped_audio
+
+    def start(self, dev_idx, rate, session=None, stop_check=None, on_done=None):
+        """Serialize turn startup: cancel prior turn, wait for release, start new turn."""
+        with self._lock:
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            prev_thread = self._thread
+            self._player.stop()
+            if prev_thread is not None and prev_thread.is_alive():
+                prev_thread.join(timeout=0.5)
+
+            cancel_event = threading.Event()
+
+            def _run():
+                try:
+                    handle_turn(
+                        dev_idx,
+                        rate,
+                        session=session,
+                        stop_check=stop_check,
+                        cancel_event=cancel_event,
+                    )
+                finally:
+                    if on_done is not None:
+                        on_done(cancel_event.is_set())
+
+            thread = threading.Thread(target=_run, daemon=True)
+            self._cancel_event = cancel_event
+            self._thread = thread
+            thread.start()
+            return thread
 
 
 # --- Input Modes ---
@@ -568,8 +928,8 @@ def count_taps(button):
 def run_gpio_mode(dev_idx, rate):
     """Use a physical button on GPIO with multi-press gestures.
 
-    Hold:        Push-to-talk recording
-    Single tap:  Play random Flowey quip
+    Hold:        Push-to-talk recording (or barge-in during playback)
+    Single tap:  Stop active speech, or play random Flowey quip when idle
     Double tap:  Toggle idle chatter on/off
     Triple tap:  Clear conversation memory (new session)
     """
@@ -577,10 +937,11 @@ def run_gpio_mode(dev_idx, rate):
 
     button = GPIOButton(GPIO_BUTTON_PIN, pull_up=True, bounce_time=0.05)
     print(f"GPIO mode: pin {GPIO_BUTTON_PIN}")
-    print("  Hold=speak | Tap=quip | 2x=toggle chatter | 3x=reset memory\n")
+    print("  Hold=speak | Tap=stop/quip | 2x=toggle chatter | 3x=reset memory\n")
 
     session = PICOCLAW_SESSION
     idle_chatter_on = IDLE_CHATTER
+    turn_worker = TurnWorker(audio_player)
 
     # Time-aware startup greeting
     greeting = STARTUP_MESSAGE or get_time_greeting()
@@ -593,66 +954,90 @@ def run_gpio_mode(dev_idx, rate):
     # Start idle chatter
     chatter = None
     if idle_chatter_on:
-        chatter = IdleChatterTimer(speak)
+        chatter = IdleChatterTimer(speak, player=audio_player)
         chatter.start()
 
     print("Ready.")
 
-    while True:
-        try:
+    try:
+        while True:
             button.wait_for_press()
-        except KeyboardInterrupt:
+
+            was_busy = (
+                turn_worker.is_active
+                or audio_player.is_playing
+                or (chatter is not None and chatter.is_speaking)
+            )
             if chatter:
-                chatter.stop()
-            print("\nBye!")
-            return
+                chatter.reset()
+            if was_busy:
+                turn_worker.cancel()
 
+            # Wait up to HOLD_THRESHOLD for release. Released first = tap; else = hold.
+            released = button.wait_for_release(timeout=HOLD_THRESHOLD)
+
+            if released:
+                # --- Tap gesture ---
+                taps = count_taps(button)
+
+                if taps == 1:
+                    if was_busy:
+                        print(" Tap — stopped")
+                        print("Ready.")
+                    else:
+                        print(" Tap — quip")
+                        play_random_sound(QUIPS_DIR)
+                elif taps == 2:
+                    idle_chatter_on = not idle_chatter_on
+                    state = "ON" if idle_chatter_on else "OFF"
+                    print(f" Double-tap — idle chatter {state}")
+                    if idle_chatter_on:
+                        if not chatter:
+                            chatter = IdleChatterTimer(speak, player=audio_player)
+                        chatter.start()
+                    else:
+                        if chatter:
+                            chatter.stop()
+                            chatter = None
+                    play_indicator("chatter_on" if idle_chatter_on else "chatter_off")
+                elif taps >= 3:
+                    session = f"voice:{int(time.time())}"
+                    print(f" Triple-tap — memory cleared (new session: {session})")
+                    play_indicator("memory_cleared")
+                continue
+
+            # --- Hold: still pressed after HOLD_THRESHOLD. Record now, stop on release. ---
+            print("\n--- Recording (release to stop) ---")
+
+            def _on_turn_done(cancelled):
+                if chatter:
+                    chatter.reset()
+                if not cancelled:
+                    print("\nReady.")
+
+            turn_worker.start(
+                dev_idx,
+                rate,
+                session=session,
+                stop_check=lambda: not button.is_pressed,
+                on_done=_on_turn_done,
+            )
+            button.wait_for_release()
+    except KeyboardInterrupt:
+        print("\nBye!")
+    finally:
         if chatter:
-            chatter.reset()
-
-        # Wait up to HOLD_THRESHOLD for release. Released first = tap; else = hold.
-        released = button.wait_for_release(timeout=HOLD_THRESHOLD)
-
-        if released:
-            # --- Tap gesture ---
-            taps = count_taps(button)
-
-            if taps == 1:
-                print(" Tap — quip")
-                play_random_sound(QUIPS_DIR)
-            elif taps == 2:
-                idle_chatter_on = not idle_chatter_on
-                state = "ON" if idle_chatter_on else "OFF"
-                print(f" Double-tap — idle chatter {state}")
-                if idle_chatter_on:
-                    if not chatter:
-                        chatter = IdleChatterTimer(speak)
-                    chatter.start()
-                else:
-                    if chatter:
-                        chatter.stop()
-                        chatter = None
-                play_indicator("chatter_on" if idle_chatter_on else "chatter_off")
-            elif taps >= 3:
-                session = f"voice:{int(time.time())}"
-                print(f" Triple-tap — memory cleared (new session: {session})")
-                play_indicator("memory_cleared")
-            continue
-
-        # --- Hold: still pressed after HOLD_THRESHOLD. Record now, stop on release. ---
-        print("\n--- Recording (release to stop) ---")
-        handle_turn(dev_idx, rate, session=session,
-                    stop_check=lambda: not button.is_pressed)
-        button.wait_for_release()
-        print("\nReady.")
+            chatter.stop()
+        turn_worker.cancel()
 
 
 def run_keyboard_mode(dev_idx, rate):
-    """Use Space key to trigger recording (for development/testing)."""
+    """Use Space key to trigger recording or cancel playback (for development/testing)."""
     import termios
     import tty
 
-    print("Keyboard mode: press SPACE to talk, 'q' to quit.\n")
+    print("Keyboard mode: press SPACE to talk (or cancel), 'q' to quit.\n")
+    turn_worker = TurnWorker(audio_player)
 
     # Time-aware startup greeting
     greeting = STARTUP_MESSAGE or get_time_greeting()
@@ -665,29 +1050,48 @@ def run_keyboard_mode(dev_idx, rate):
     # Start idle chatter
     chatter = None
     if IDLE_CHATTER:
-        chatter = IdleChatterTimer(speak)
+        chatter = IdleChatterTimer(speak, player=audio_player)
         chatter.start()
 
     old_settings = termios.tcgetattr(sys.stdin)
     try:
-        tty.setraw(sys.stdin.fileno())
+        tty.setcbreak(sys.stdin.fileno())
 
         while True:
+            ready, _, _ = select.select([sys.stdin], [], [], 0.05)
+            if not ready:
+                continue
             key = sys.stdin.read(1)
-            if key in ('q', 'Q', '\x03'):
+            if not key or key in ('q', 'Q', '\x03'):
+                if chatter:
+                    chatter.stop()
+                turn_worker.cancel()
                 break
             if key == ' ':
+                was_busy = (
+                    turn_worker.is_active
+                    or audio_player.is_playing
+                    or (chatter is not None and chatter.is_speaking)
+                )
                 if chatter:
                     chatter.reset()
-                termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
-                handle_turn(dev_idx, rate)
-                print("\n[SPACE] to speak, [q] to quit\n")
-                tty.setraw(sys.stdin.fileno())
+                if was_busy:
+                    turn_worker.cancel()
+                    print("\n[Stopped — SPACE to speak, q to quit]\n", flush=True)
+                else:
+                    def _on_turn_done(cancelled):
+                        if chatter:
+                            chatter.reset()
+                        if not cancelled:
+                            print("\n[SPACE] to speak, [q] to quit\n", flush=True)
+
+                    turn_worker.start(dev_idx, rate, on_done=_on_turn_done)
     except KeyboardInterrupt:
         pass
     finally:
         if chatter:
             chatter.stop()
+        turn_worker.cancel()
         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
         print("\nBye!")
 
