@@ -89,13 +89,13 @@ def validate_config():
 def find_alsa_device_by_hint(hint, cmd="aplay"):
     """Find ALSA plughw device string by name hint. Survives reboots."""
     try:
-        result = subprocess.run([cmd, "-l"], capture_output=True, text=True)
+        result = subprocess.run([cmd, "-l"], check=False, capture_output=True, text=True)
         for line in result.stdout.split("\n"):
             if "card" in line and hint.lower() in line.lower():
                 card = line.split("card ")[1].split(":")[0].strip()
                 device = line.split("device ")[1].split(":")[0].strip()
                 return f"plughw:{card},{device}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         print(f"ALSA device probe failed ({cmd}): {e}", file=sys.stderr)
     return None
 
@@ -128,7 +128,7 @@ def find_working_rate(device_idx):
                                   channels=1, dtype="float32")
             test.close()
             return rate
-        except Exception:
+        except Exception:  # noqa: BLE001, S112
             continue
     raise RuntimeError("No supported sample rate found")
 
@@ -226,7 +226,7 @@ def resample(audio, src_rate, dst_rate):
     if src_rate == dst_rate or audio.size == 0:
         return audio
     duration = audio.shape[0] / float(src_rate)
-    dst_len = max(1, int(round(duration * dst_rate)))
+    dst_len = max(1, round(duration * dst_rate))
     src_x = np.linspace(0, duration, num=audio.shape[0], endpoint=False)
     dst_x = np.linspace(0, duration, num=dst_len, endpoint=False)
     return np.interp(dst_x, src_x, audio).astype(np.float32)
@@ -285,7 +285,7 @@ def ask_picoclaw(message, session=None):
     result = subprocess.run(
         [PICOCLAW_BIN, "agent", "-m", message,
          "--model", PICOCLAW_MODEL, "-s", session or PICOCLAW_SESSION],
-        capture_output=True, text=True, timeout=120,
+        check=False, capture_output=True, text=True, timeout=120,
     )
     if result.returncode != 0:
         err = (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
@@ -352,17 +352,17 @@ def tts_chunk(text):
 
 def play_audio_file(path):
     if shutil.which("mpg123") and path.endswith(".mp3"):
-        subprocess.run(["mpg123", "-q", "-a", OUTPUT_DEVICE, path])
+        subprocess.run(["mpg123", "-q", "-a", OUTPUT_DEVICE, path], check=False)
     elif shutil.which("aplay"):
         wav_path = path.replace(".mp3", ".wav")
         if path.endswith(".mp3") and shutil.which("ffmpeg"):
             subprocess.run(["ffmpeg", "-y", "-i", path, wav_path],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                           check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             path = wav_path
         subprocess.run(["aplay", "-D", OUTPUT_DEVICE, path],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                       check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     elif shutil.which("ffplay"):
-        subprocess.run(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path])
+        subprocess.run(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path], check=False)
 
 
 def speak_and_play(text):
@@ -387,7 +387,7 @@ def speak_and_play(text):
                     with open(path, "wb") as f:
                         f.write(mp3_data)
                     audio_queue.put(path)
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001
                     print(f"\n  TTS error on chunk {i}: {e}", flush=True)
             gen_done.set()
 
@@ -467,7 +467,7 @@ class IdleChatterTimer:
                 if line:
                     try:
                         self._speak(line)
-                    except Exception as e:
+                    except Exception as e:  # noqa: BLE001
                         print(f"Idle chatter error: {e}", flush=True)
 
 
@@ -518,7 +518,7 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
     print(" Transcribing...", end=" ", flush=True)
     try:
         text = transcribe("last_input.wav")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         print(f"error: {e}")
         return
     print(f'You: "{text}"')
@@ -530,7 +530,7 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
     print(" Thinking...", end=" ", flush=True)
     try:
         reply = ask_picoclaw(text, session=session)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         print(f"error: {e}")
         return
     print(f'Flowey: "{reply}"')
@@ -542,7 +542,7 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
     print(" Speaking...", flush=True)
     try:
         speak_and_play(reply)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         print(f" TTS error: {e}")
 
 
@@ -587,7 +587,7 @@ def run_gpio_mode(dev_idx, rate):
     if greeting:
         try:
             speak(greeting)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             print(f"Startup speak error: {e}")
 
     # Start idle chatter
@@ -659,7 +659,7 @@ def run_keyboard_mode(dev_idx, rate):
     if greeting:
         try:
             speak(greeting)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             print(f"Startup speak error: {e}")
 
     # Start idle chatter
@@ -698,7 +698,7 @@ def has_gpio():
         from gpiozero import Button as GPIOButton
         GPIOButton(GPIO_BUTTON_PIN, pull_up=True).close()
         return True
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False
 
 

@@ -1,9 +1,6 @@
 """Flowey idle chatter — random comments every few minutes, time-aware greetings."""
 
-import json
-import os
 import random
-import time
 from datetime import datetime
 from pathlib import Path
 

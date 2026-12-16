@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: Lint and validate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: voice-assistant/requirements.txt
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq portaudio19-dev shellcheck
+
+      - name: Install Python dependencies and Ruff
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r voice-assistant/requirements.txt ruff
+
+      - name: Lint Python with Ruff
+        run: ruff check voice-assistant/
+
+      - name: Compile-check Python modules
+        run: python3 -m py_compile voice-assistant/voice_assistant.py voice-assistant/idle_chatter.py
+
+      - name: Syntax-check shell scripts
+        run: bash -n deploy.sh scripts/cleanup.sh scripts/setup.sh scripts/start.sh scripts/wifi-watchdog.sh
+
+      - name: Lint shell scripts with ShellCheck
+        run: shellcheck deploy.sh scripts/cleanup.sh scripts/setup.sh scripts/start.sh scripts/wifi-watchdog.sh
+
+      - name: Validate systemd unit files
+        run: |
+          python3 -c '
+          import configparser, pathlib, sys
+
+          required = {
+              "Unit": ("Description",),
+              "Service": ("ExecStart",),
+              "Install": ("WantedBy",),
+          }
+
+          for path in sys.argv[1:]:
+              cp = configparser.ConfigParser(interpolation=None, strict=True)
+              cp.optionxform = str
+              with pathlib.Path(path).open(encoding="utf-8") as fh:
+                  cp.read_file(fh)
+              for section, keys in required.items():
+                  if not cp.has_section(section):
+                      raise SystemExit(f"{path}: missing [{section}] section")
+                  for key in keys:
+                      if not cp.get(section, key, fallback="").strip():
+                          raise SystemExit(f"{path}: missing or empty {key} in [{section}]")
+              print(f"OK: {path}")
+          ' systemd/picoclaw-gateway.service systemd/talking-flower.service
