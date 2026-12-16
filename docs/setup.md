@@ -61,6 +61,17 @@ bash deploy.sh
 
 Pulls latest from git and syncs character files to PicoClaw's workspace. Character changes take effect immediately. If `voice_assistant.py` changed, restart the service: `sudo systemctl restart talking-flower`.
 
+## Updating Python dependencies
+
+`voice-assistant/requirements.txt` lists the direct Python dependencies, and `voice-assistant/requirements.lock` pins exact versions and SHA-256 hashes for all direct and transitive dependencies. `scripts/setup.sh` installs from `requirements.lock` with `--require-hashes`.
+
+After editing `voice-assistant/requirements.txt`, regenerate the lockfile with [`pip-tools`](https://github.com/jazzband/pip-tools) and commit both files together:
+
+```bash
+cd voice-assistant
+pip-compile --generate-hashes --allow-unsafe --output-file=requirements.lock requirements.txt
+```
+
 ## Customizing the character
 
 Personality lives in four Markdown files in PicoClaw's workspace:

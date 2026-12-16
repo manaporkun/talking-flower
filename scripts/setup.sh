@@ -14,7 +14,7 @@ sudo apt-get install -y -qq python3 python3-venv python3-pip \
 echo "[2/4] Setting up Python environment..."
 cd "$(dirname "$0")/../voice-assistant"
 python3 -m venv .venv
-.venv/bin/pip install -q -r requirements.txt
+.venv/bin/pip install -q --require-hashes -r requirements.lock
 
 # Copy .env if not present
 echo "[3/4] Checking config..."
