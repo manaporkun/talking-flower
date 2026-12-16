@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Talking Flower — setup script for Raspberry Pi Zero 2 WH
-set -e
+set -euo pipefail
 
 echo "=== Talking Flower Setup ==="
 
