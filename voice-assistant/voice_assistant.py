@@ -144,6 +144,7 @@ def record_until_silence(device_idx, rate, stop_check=None):
     frames = []
     speech_detected = False
     silence_start = None
+    trim_silence = False
 
     def callback(indata, frame_count, time_info, status):
         q.put(indata.copy())
@@ -160,13 +161,7 @@ def record_until_silence(device_idx, rate, stop_check=None):
         while True:
             if stop_check and stop_check():
                 print("\r\033[K Stopped.", flush=True)
-                while not q.empty():
-                    frames.append(q.get_nowait())
-                stream.stop()
-                stream.close()
-                if not frames:
-                    return np.array([], dtype=np.float32), rate
-                return np.concatenate(frames, axis=0).squeeze(), rate
+                break
 
             if time.monotonic() - start_time > MAX_RECORD_SECONDS:
                 print("\r\033[K Max duration reached.", flush=True)
@@ -194,30 +189,30 @@ def record_until_silence(device_idx, rate, stop_check=None):
                         silence_start = time.monotonic()
                     elif time.monotonic() - silence_start >= SILENCE_DURATION:
                         print("\r\033[K Processing...", flush=True)
-                        while not q.empty():
-                            frames.append(q.get_nowait())
-                        stream.stop()
-                        stream.close()
-                        if not frames:
-                            return np.array([], dtype=np.float32), rate
-                        audio = np.concatenate(frames, axis=0).squeeze()
-                        trim = int(SILENCE_DURATION * rate)
-                        if audio.size > trim:
-                            audio = audio[:-trim]
-                        return audio, rate
+                        trim_silence = True
+                        break
                 else:
                     print("\r\033[K Listening...", end="", flush=True)
 
+            if trim_silence:
+                break
+
     except KeyboardInterrupt:
         pass
+    finally:
+        stream.stop()
+        stream.close()
 
-    stream.stop()
-    stream.close()
     while not q.empty():
         frames.append(q.get_nowait())
     if not frames:
         return np.array([], dtype=np.float32), rate
-    return np.concatenate(frames, axis=0).squeeze(), rate
+    audio = np.concatenate(frames, axis=0).squeeze()
+    if trim_silence:
+        trim = int(SILENCE_DURATION * rate)
+        if audio.size > trim:
+            audio = audio[:-trim]
+    return audio, rate
 
 
 # --- Audio Helpers ---
