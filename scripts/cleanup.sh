@@ -26,10 +26,27 @@ fi
 # Clean old voice sessions (keep last 5)
 SESSION_DIR="$WORKSPACE/sessions"
 if [ -d "$SESSION_DIR" ]; then
-    ls -t "$SESSION_DIR"/voice*.jsonl 2>/dev/null | tail -n +6 | while read f; do
-        rm -f "$f" "${f%.jsonl}.meta.json"
-        echo "$(date): Cleaned old session: $f" >> "$LOG"
-    done
+    count=0
+    while IFS= read -r -d '' entry; do
+        f="${entry#* }"
+        count=$((count + 1))
+        if [ "$count" -le 5 ]; then
+            continue
+        fi
+        case "$f" in
+            "$SESSION_DIR/"*)
+                base="${f#"$SESSION_DIR/"}"
+                if [ -z "$base" ] || [ "$base" = "." ] || [ "$base" = ".." ] || [[ "$base" == */* ]]; then
+                    continue
+                fi
+                ;;
+            *)
+                continue
+                ;;
+        esac
+        rm -f -- "$f" "${f%.jsonl}.meta.json"
+        printf '%s: Cleaned old session: %q\n' "$(date)" "$f" >> "$LOG"
+    done < <(find "$SESSION_DIR" -maxdepth 1 -type f -name 'voice*.jsonl' -printf '%T@ %p\0' 2>/dev/null | LC_ALL=C sort -z -rn)
 fi
 
 echo "$(date): Cleanup done." >> "$LOG"
