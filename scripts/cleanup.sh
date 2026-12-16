@@ -26,7 +26,8 @@ fi
 # Clean old voice sessions (keep last 5)
 SESSION_DIR="$WORKSPACE/sessions"
 if [ -d "$SESSION_DIR" ]; then
-    ls -t "$SESSION_DIR"/voice*.jsonl 2>/dev/null | tail -n +6 | while read f; do
+    # shellcheck disable=SC2012
+    ls -t "$SESSION_DIR"/voice*.jsonl 2>/dev/null | tail -n +6 | while IFS= read -r f; do
         rm -f "$f" "${f%.jsonl}.meta.json"
         echo "$(date): Cleaned old session: $f" >> "$LOG"
     done
