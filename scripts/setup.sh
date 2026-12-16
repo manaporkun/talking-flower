@@ -19,10 +19,11 @@ python3 -m venv .venv
 # Copy .env if not present
 echo "[3/4] Checking config..."
 if [ ! -f .env ]; then
-    cp .env.example .env
+    install -m 600 .env.example .env
     echo "  Created .env from template — edit it with your API keys!"
 else
-    echo "  .env already exists, skipping."
+    chmod 600 .env
+    echo "  .env already exists, ensured 600 permissions."
 fi
 
 # Check audio devices

@@ -20,7 +20,7 @@ chmod +x scripts/*.sh
 
 ```bash
 cd voice-assistant
-cp .env.example .env
+install -m 600 .env.example .env
 nano .env
 ```
 
