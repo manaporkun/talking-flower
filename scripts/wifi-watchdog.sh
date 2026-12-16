@@ -2,6 +2,8 @@
 # WiFi watchdog — restarts wlan0 if connectivity is lost
 # Run via cron: */2 * * * * $HOME/talking-flower/scripts/wifi-watchdog.sh
 
+set -euo pipefail
+
 PING_TARGET="1.1.1.1"
 LOG="/tmp/wifi-watchdog.log"
 
