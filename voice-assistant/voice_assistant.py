@@ -11,10 +11,12 @@ import sys
 import threading
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import requests
+from requests.adapters import HTTPAdapter
 import sounddevice as sd
 from dotenv import load_dotenv
 
@@ -26,6 +28,11 @@ ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "")
 ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_v3")
 ELEVENLABS_STT_MODEL = os.getenv("ELEVENLABS_STT_MODEL", "scribe_v1")
+TTS_MAX_WORKERS = max(1, int(os.getenv("TTS_MAX_WORKERS", "2")))
+
+ELEVENLABS_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text"
+OPENAI_STT_URL = "https://api.openai.com/v1/audio/transcriptions"
+ELEVENLABS_TTS_URL_TEMPLATE = "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_TRANSCRIBE_MODEL = os.getenv("OPENAI_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
@@ -62,6 +69,19 @@ INPUT_FALLBACK_RATES = [16000, 48000, 44100, 32000, 8000]
 # Serializes all audio output so idle chatter, quips, indicators, and replies
 # never overlap or trigger concurrent ElevenLabs calls.
 _audio_lock = threading.Lock()
+
+
+def _create_http_session(max_workers=TTS_MAX_WORKERS):
+    """Create a shared HTTP session sized for bounded concurrent TTS + STT."""
+    session = requests.Session()
+    pool_size = max(1, max_workers) + 2
+    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+_http_session = _create_http_session()
 
 
 # --- Config validation ---
@@ -245,8 +265,8 @@ def save_wav(path, audio, rate):
 
 def transcribe_elevenlabs(wav_path):
     with open(wav_path, "rb") as f:
-        r = requests.post(
-            "https://api.elevenlabs.io/v1/speech-to-text",
+        r = _http_session.post(
+            ELEVENLABS_STT_URL,
             headers={"xi-api-key": ELEVENLABS_API_KEY},
             files={"file": (Path(wav_path).name, f, "audio/wav")},
             data={"model_id": ELEVENLABS_STT_MODEL, "language_code": "en"},
@@ -262,8 +282,8 @@ def transcribe_openai(wav_path):
         data = {"model": OPENAI_TRANSCRIBE_MODEL}
         if OPENAI_TRANSCRIBE_LANGUAGE:
             data["language"] = OPENAI_TRANSCRIBE_LANGUAGE
-        r = requests.post(
-            "https://api.openai.com/v1/audio/transcriptions",
+        r = _http_session.post(
+            OPENAI_STT_URL,
             headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
             files={"file": (Path(wav_path).name, f, "audio/wav")},
             data=data, timeout=120,
@@ -331,8 +351,8 @@ def split_sentences(text):
 
 
 def tts_chunk(text):
-    r = requests.post(
-        f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}",
+    r = _http_session.post(
+        ELEVENLABS_TTS_URL_TEMPLATE.format(voice_id=ELEVENLABS_VOICE_ID),
         headers={
             "xi-api-key": ELEVENLABS_API_KEY,
             "Content-Type": "application/json",
@@ -376,29 +396,26 @@ def speak_and_play(text):
             play_audio_file("response_0.mp3")
             return
 
-        audio_queue = queue.Queue()
-        gen_done = threading.Event()
+        def synthesize_chunk(i, chunk):
+            mp3_data = tts_chunk(chunk)
+            path = f"response_{i}.mp3"
+            with open(path, "wb") as f:
+                f.write(mp3_data)
+            return path
 
-        def generate_worker():
-            for i, chunk in enumerate(chunks):
+        max_workers = max(1, min(TTS_MAX_WORKERS, len(chunks)))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                (i, executor.submit(synthesize_chunk, i, chunk))
+                for i, chunk in enumerate(chunks)
+            ]
+            for i, future in futures:
                 try:
-                    mp3_data = tts_chunk(chunk)
-                    path = f"response_{i}.mp3"
-                    with open(path, "wb") as f:
-                        f.write(mp3_data)
-                    audio_queue.put(path)
+                    path = future.result()
                 except Exception as e:
                     print(f"\n  TTS error on chunk {i}: {e}", flush=True)
-            gen_done.set()
-
-        threading.Thread(target=generate_worker, daemon=True).start()
-
-        while True:
-            try:
-                play_audio_file(audio_queue.get(timeout=0.1))
-            except queue.Empty:
-                if gen_done.is_set() and audio_queue.empty():
-                    break
+                    continue
+                play_audio_file(path)
 
 
 def speak(text):
