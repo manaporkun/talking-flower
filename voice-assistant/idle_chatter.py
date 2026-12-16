@@ -1,14 +1,7 @@
 """Flowey idle chatter — random comments every few minutes, time-aware greetings."""
 
-import json
-import os
 import random
-import time
 from datetime import datetime
-from pathlib import Path
-
-CHATTER_DIR = Path(__file__).parent / "chatter_cache"
-CHATTER_DIR.mkdir(exist_ok=True)
 
 # Flowey-style idle lines — pre-written so no LLM call needed
 # Mix of: bored, lonely, passive-aggressive, jealous, opinionated, dramatic
