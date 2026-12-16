@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import wave
@@ -56,6 +57,9 @@ HOLD_THRESHOLD = float(os.getenv("HOLD_THRESHOLD", "0.3"))
 TAP_WINDOW = float(os.getenv("TAP_WINDOW", "0.4"))
 QUIPS_DIR = Path(os.getenv("QUIPS_DIR", str(Path.home() / ".picoclaw/workspace/skills/flowey-telegram-voice/quips_wav")))
 INDICATORS_DIR = Path(os.getenv("INDICATORS_DIR", str(Path.home() / ".picoclaw/workspace/skills/flowey-telegram-voice/indicators_wav")))
+ERRORS_DIR = Path(os.getenv("ERRORS_DIR", str(Path(__file__).resolve().parent / "sounds" / "errors")))
+STARTUP_ERROR_COOLDOWN = int(os.getenv("STARTUP_ERROR_COOLDOWN", "600"))
+STARTUP_ERROR_COOLDOWN_DIR = Path(os.getenv("STARTUP_ERROR_COOLDOWN_DIR", "/tmp"))
 
 INPUT_FALLBACK_RATES = [16000, 48000, 44100, 32000, 8000]
 
@@ -81,7 +85,9 @@ def validate_config():
         print("Configuration errors:", file=sys.stderr)
         for e in errors:
             print(f"  - {e}", file=sys.stderr)
+        play_startup_error("config_error")
         sys.exit(1)
+    clear_startup_error_cooldown("config_error")
 
 
 # --- Audio Device Detection ---
@@ -110,7 +116,11 @@ def resolve_output_device():
 
 def resolve_input_device():
     """Find sounddevice input index by hint."""
-    devices = sd.query_devices()
+    try:
+        devices = sd.query_devices()
+    except Exception:
+        play_startup_error("mic_error")
+        raise
     needle = INPUT_DEVICE_HINT.lower()
     for i, dev in enumerate(devices):
         if dev.get("max_input_channels", 0) > 0 and needle in dev["name"].lower():
@@ -118,6 +128,7 @@ def resolve_input_device():
     for i, dev in enumerate(devices):
         if dev.get("max_input_channels", 0) > 0:
             return i, dev["name"]
+    play_startup_error("mic_error")
     raise RuntimeError("No input audio device found")
 
 
@@ -130,6 +141,7 @@ def find_working_rate(device_idx):
             return rate
         except Exception:
             continue
+    play_startup_error("mic_error")
     raise RuntimeError("No supported sample rate found")
 
 
@@ -378,6 +390,7 @@ def speak_and_play(text):
 
         audio_queue = queue.Queue()
         gen_done = threading.Event()
+        chunk_errors = []
 
         def generate_worker():
             for i, chunk in enumerate(chunks):
@@ -389,6 +402,7 @@ def speak_and_play(text):
                     audio_queue.put(path)
                 except Exception as e:
                     print(f"\n  TTS error on chunk {i}: {e}", flush=True)
+                    chunk_errors.append(e)
             gen_done.set()
 
         threading.Thread(target=generate_worker, daemon=True).start()
@@ -399,6 +413,9 @@ def speak_and_play(text):
             except queue.Empty:
                 if gen_done.is_set() and audio_queue.empty():
                     break
+
+        if chunk_errors:
+            _play_error_sound_unlocked(classify_error(chunk_errors[-1]))
 
 
 def speak(text):
@@ -468,7 +485,9 @@ class IdleChatterTimer:
                     try:
                         self._speak(line)
                     except Exception as e:
-                        print(f"Idle chatter error: {e}", flush=True)
+                        # Intentionally suppress audible error cues during
+                        # background idle chatter to avoid startling users.
+                        print(f"Idle chatter error (audio alert suppressed): {e}", flush=True)
 
 
 # --- Button Sounds ---
@@ -490,6 +509,145 @@ def play_indicator(name):
             play_audio_file(str(path))
 
 
+# --- Offline Error Audio ---
+
+_NETWORK_ERROR_KEYWORDS = (
+    "connection",
+    "timed out",
+    "timeout",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "network is unreachable",
+    "no route to host",
+    "failed to resolve",
+    "could not resolve",
+    "dial tcp",
+    "dns",
+)
+
+_FALLBACK_BEEP_PATTERNS = {
+    "config_error": [(261.63, 0.14), (392.00, 0.14), (261.63, 0.20)],
+    "mic_error": [(293.66, 0.12), (246.94, 0.18)],
+    "didnt_hear": [(587.33, 0.12), (739.99, 0.16)],
+    "network_error": [(392.00, 0.14), (329.63, 0.14), (261.63, 0.20)],
+    "service_error": [(440.00, 0.14), (293.66, 0.20)],
+    "wifi_restored": [(523.25, 0.12), (659.25, 0.12), (783.99, 0.20)],
+}
+
+
+def classify_error(exc):
+    """Classify an exception as 'network_error' or 'service_error'."""
+    if isinstance(
+        exc,
+        (
+            requests.ConnectionError,
+            requests.Timeout,
+            ConnectionError,
+            TimeoutError,
+            subprocess.TimeoutExpired,
+        ),
+    ):
+        return "network_error"
+    msg = str(exc).lower()
+    if any(kw in msg for kw in _NETWORK_ERROR_KEYWORDS):
+        return "network_error"
+    return "service_error"
+
+
+def _synthesize_fallback_beep(name, rate=16000):
+    """Synthesize a short mono 16-bit PCM fallback beep WAV and play it."""
+    pattern = _FALLBACK_BEEP_PATTERNS.get(name, [(440.0, 0.14), (330.0, 0.18)])
+    gap = np.zeros(int(rate * 0.04), dtype=np.float32)
+    segments = []
+    for freq, duration in pattern:
+        n = max(1, int(rate * duration))
+        t = np.arange(n, dtype=np.float32) / float(rate)
+        tone = 0.5 * np.sin(2.0 * np.pi * freq * t)
+        fade = min(int(rate * 0.015), n // 2)
+        if fade > 0:
+            ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+            tone[:fade] *= ramp
+            tone[-fade:] *= ramp[::-1]
+        segments.append(tone)
+        segments.append(gap)
+    audio = np.concatenate(segments) if segments else np.zeros(1, dtype=np.float32)
+    pcm16 = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=f"talking-flower-beep-{name}-",
+            suffix=".wav",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+        with wave.open(tmp_path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(rate)
+            wf.writeframes(pcm16.tobytes())
+        play_audio_file(tmp_path)
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _play_error_sound_unlocked(name):
+    """Play bundled error WAV (or fallback beep if missing). Caller holds _audio_lock."""
+    path = ERRORS_DIR / f"{name}.wav"
+    try:
+        if path.exists():
+            play_audio_file(str(path))
+        else:
+            _synthesize_fallback_beep(name)
+    except Exception as e:
+        print(f"Error sound playback failed ({name}): {e}", file=sys.stderr, flush=True)
+
+
+def play_error_sound(name):
+    """Play an offline error earcon serialized via _audio_lock."""
+    with _audio_lock:
+        _play_error_sound_unlocked(name)
+
+
+def _startup_cooldown_path(name):
+    return STARTUP_ERROR_COOLDOWN_DIR / f"talking-flower-startup-error-{name}.ts"
+
+
+def clear_startup_error_cooldown(name):
+    """Remove startup error cooldown marker once the check succeeds."""
+    try:
+        _startup_cooldown_path(name).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def play_startup_error(name, cooldown_seconds=None):
+    """Play a startup error sound at most once per cooldown window across restarts."""
+    cooldown = STARTUP_ERROR_COOLDOWN if cooldown_seconds is None else cooldown_seconds
+    ts_path = _startup_cooldown_path(name)
+    now = time.time()
+    try:
+        if ts_path.exists():
+            last_played = float(ts_path.read_text().strip())
+            if now - last_played < cooldown:
+                return False
+    except (OSError, ValueError):
+        pass
+
+    try:
+        ts_path.parent.mkdir(parents=True, exist_ok=True)
+        ts_path.write_text(f"{now}\n")
+    except OSError:
+        pass
+
+    play_error_sound(name)
+    return True
+
+
 # --- Conversation Turn ---
 
 def handle_turn(dev_idx, rate, session=None, stop_check=None):
@@ -498,6 +656,7 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
 
     if audio.size == 0:
         print(" No audio captured.")
+        play_error_sound("didnt_hear")
         return
 
     duration = audio.size / actual_rate
@@ -506,9 +665,11 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
 
     if duration < MIN_SPEECH_DURATION:
         print(" Too short, skipping.")
+        play_error_sound("didnt_hear")
         return
     if peak < 0.01:
         print(" Too quiet, skipping.")
+        play_error_sound("didnt_hear")
         return
 
     if actual_rate != SAMPLE_RATE:
@@ -520,11 +681,13 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
         text = transcribe("last_input.wav")
     except Exception as e:
         print(f"error: {e}")
+        play_error_sound(classify_error(e))
         return
     print(f'You: "{text}"')
 
     if not text or len(text) < 2:
         print(" Empty transcript, skipping.")
+        play_error_sound("didnt_hear")
         return
 
     print(" Thinking...", end=" ", flush=True)
@@ -532,11 +695,13 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
         reply = ask_picoclaw(text, session=session)
     except Exception as e:
         print(f"error: {e}")
+        play_error_sound(classify_error(e))
         return
     print(f'Flowey: "{reply}"')
 
     if not reply or reply == "[no response]":
         print(" No response.")
+        play_error_sound("service_error")
         return
 
     print(" Speaking...", flush=True)
@@ -544,6 +709,7 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
         speak_and_play(reply)
     except Exception as e:
         print(f" TTS error: {e}")
+        play_error_sound(classify_error(e))
 
 
 # --- Input Modes ---
@@ -589,6 +755,7 @@ def run_gpio_mode(dev_idx, rate):
             speak(greeting)
         except Exception as e:
             print(f"Startup speak error: {e}")
+            play_error_sound(classify_error(e))
 
     # Start idle chatter
     chatter = None
@@ -661,6 +828,7 @@ def run_keyboard_mode(dev_idx, rate):
             speak(greeting)
         except Exception as e:
             print(f"Startup speak error: {e}")
+            play_error_sound(classify_error(e))
 
     # Start idle chatter
     chatter = None
@@ -708,6 +876,7 @@ def main():
     validate_config()
     dev_idx, dev_name = resolve_input_device()
     rate = find_working_rate(dev_idx)
+    clear_startup_error_cooldown("mic_error")
 
     print("=== Talking Flower Voice Assistant ===")
     print(f"Input:  {dev_name} ({rate}Hz)")
