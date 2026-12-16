@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import wave
@@ -57,11 +58,23 @@ TAP_WINDOW = float(os.getenv("TAP_WINDOW", "0.4"))
 QUIPS_DIR = Path(os.getenv("QUIPS_DIR", str(Path.home() / ".picoclaw/workspace/skills/flowey-telegram-voice/quips_wav")))
 INDICATORS_DIR = Path(os.getenv("INDICATORS_DIR", str(Path.home() / ".picoclaw/workspace/skills/flowey-telegram-voice/indicators_wav")))
 
+_BUNDLED_SOUNDS_DIR = Path(__file__).resolve().parent / "sounds"
+BUNDLED_THINKING_DIR = _BUNDLED_SOUNDS_DIR / "thinking"
+_THINKING_DIR_ENV = os.getenv("THINKING_DIR", "").strip()
+THINKING_DIR = Path(_THINKING_DIR_ENV) if _THINKING_DIR_ENV else BUNDLED_THINKING_DIR
+
+AUDIO_CUES_ENABLED = os.getenv("AUDIO_CUES_ENABLED", "1").lower() not in ("0", "false", "no", "off")
+CUE_VOLUME = max(0.0, min(1.0, float(os.getenv("CUE_VOLUME", "0.35"))))
+THINKING_SOUNDS_ENABLED = os.getenv("THINKING_SOUNDS_ENABLED", "1").lower() not in ("0", "false", "no", "off")
+THINKING_DELAY = max(0.0, float(os.getenv("THINKING_DELAY", "0.6")))
+
 INPUT_FALLBACK_RATES = [16000, 48000, 44100, 32000, 8000]
 
-# Serializes all audio output so idle chatter, quips, indicators, and replies
-# never overlap or trigger concurrent ElevenLabs calls.
+# Serializes all audio output so idle chatter, quips, indicators, cues,
+# thinking clips, and replies never overlap or trigger concurrent ElevenLabs calls.
 _audio_lock = threading.Lock()
+_cue_wav_cache = {}
+_cue_cache_lock = threading.Lock()
 
 
 # --- Config validation ---
@@ -138,12 +151,23 @@ OUTPUT_DEVICE = resolve_output_device()
 
 # --- Recording ---
 
-def record_until_silence(device_idx, rate, stop_check=None):
-    """Record audio. Stop on silence after speech, or when stop_check() is true."""
+def record_until_silence(device_idx, rate, stop_check=None, use_vad=None):
+    """Record audio. Stop on silence after speech, or when stop_check() is true.
+
+    When stop_check is provided (physical push-to-talk hold mode), VAD silence
+    auto-stop is disabled by default so recording stays open while the button
+    is held. In keyboard mode (stop_check is None), VAD silence auto-stop
+    remains active.
+    """
+    if use_vad is None:
+        use_vad = stop_check is None
+
     q = queue.Queue()
     frames = []
     speech_detected = False
     silence_start = None
+    interrupted = False
+    trim_silence = False
 
     def callback(indata, frame_count, time_info, status):
         q.put(indata.copy())
@@ -152,21 +176,22 @@ def record_until_silence(device_idx, rate, stop_check=None):
                             channels=1, dtype="float32", callback=callback)
     stream.start()
 
-    start_time = time.monotonic()
     chunk_samples = int(rate * 0.1)
     buf = np.array([], dtype=np.float32)
 
     try:
+        # Play start cue after input stream is open, then discard frames captured
+        # during the chime so the microphone does not transcribe the chime.
+        play_cue("start")
+        while not q.empty():
+            q.get_nowait()
+
+        start_time = time.monotonic()
+
         while True:
             if stop_check and stop_check():
                 print("\r\033[K Stopped.", flush=True)
-                while not q.empty():
-                    frames.append(q.get_nowait())
-                stream.stop()
-                stream.close()
-                if not frames:
-                    return np.array([], dtype=np.float32), rate
-                return np.concatenate(frames, axis=0).squeeze(), rate
+                break
 
             if time.monotonic() - start_time > MAX_RECORD_SECONDS:
                 print("\r\033[K Max duration reached.", flush=True)
@@ -189,35 +214,40 @@ def record_until_silence(device_idx, rate, stop_check=None):
                     silence_start = None
                     bar = "#" * min(40, int(rms * 400))
                     print(f"\r\033[K [{bar:<40}]", end="", flush=True)
-                elif speech_detected:
+                elif use_vad and speech_detected:
                     if silence_start is None:
                         silence_start = time.monotonic()
                     elif time.monotonic() - silence_start >= SILENCE_DURATION:
                         print("\r\033[K Processing...", flush=True)
-                        while not q.empty():
-                            frames.append(q.get_nowait())
-                        stream.stop()
-                        stream.close()
-                        if not frames:
-                            return np.array([], dtype=np.float32), rate
-                        audio = np.concatenate(frames, axis=0).squeeze()
-                        trim = int(SILENCE_DURATION * rate)
-                        if audio.size > trim:
-                            audio = audio[:-trim]
-                        return audio, rate
+                        trim_silence = True
+                        break
                 else:
                     print("\r\033[K Listening...", end="", flush=True)
 
-    except KeyboardInterrupt:
-        pass
+            if trim_silence:
+                break
 
-    stream.stop()
-    stream.close()
+    except KeyboardInterrupt:
+        interrupted = True
+    finally:
+        stream.stop()
+        stream.close()
+
     while not q.empty():
         frames.append(q.get_nowait())
+
+    if not interrupted:
+        play_cue_async("stop")
+
     if not frames:
         return np.array([], dtype=np.float32), rate
-    return np.concatenate(frames, axis=0).squeeze(), rate
+
+    audio = np.concatenate(frames, axis=0).squeeze()
+    if trim_silence:
+        trim = int(SILENCE_DURATION * rate)
+        if audio.size > trim:
+            audio = audio[:-trim]
+    return audio, rate
 
 
 # --- Audio Helpers ---
@@ -350,49 +380,81 @@ def tts_chunk(text):
     return r.content
 
 
-def play_audio_file(path):
+def start_audio_process(path):
+    """Start non-blocking audio playback and return the Popen handle (or None)."""
+    path = str(path)
     if shutil.which("mpg123") and path.endswith(".mp3"):
-        subprocess.run(["mpg123", "-q", "-a", OUTPUT_DEVICE, path])
-    elif shutil.which("aplay"):
-        wav_path = path.replace(".mp3", ".wav")
+        return subprocess.Popen(["mpg123", "-q", "-a", OUTPUT_DEVICE, path])
+    if shutil.which("aplay"):
         if path.endswith(".mp3") and shutil.which("ffmpeg"):
+            wav_path = path.replace(".mp3", ".wav")
             subprocess.run(["ffmpeg", "-y", "-i", path, wav_path],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             path = wav_path
-        subprocess.run(["aplay", "-D", OUTPUT_DEVICE, path],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    elif shutil.which("ffplay"):
-        subprocess.run(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path])
+        return subprocess.Popen(["aplay", "-D", OUTPUT_DEVICE, path],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if shutil.which("ffplay"):
+        return subprocess.Popen(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return None
 
 
-def speak_and_play(text):
-    with _audio_lock:
-        chunks = split_sentences(text)
+def play_audio_file(path):
+    proc = start_audio_process(path)
+    if proc is not None:
+        proc.wait()
 
-        if len(chunks) == 1:
-            mp3_data = tts_chunk(chunks[0])
-            with open("response_0.mp3", "wb") as f:
-                f.write(mp3_data)
+
+def speak_and_play(text, on_first_chunk_ready=None):
+    chunks = split_sentences(text)
+
+    if len(chunks) == 1:
+        mp3_data = tts_chunk(chunks[0])
+        with open("response_0.mp3", "wb") as f:
+            f.write(mp3_data)
+        if on_first_chunk_ready:
+            on_first_chunk_ready()
+        with _audio_lock:
             play_audio_file("response_0.mp3")
-            return
+        return
 
-        audio_queue = queue.Queue()
-        gen_done = threading.Event()
+    audio_queue = queue.Queue()
+    gen_done = threading.Event()
+    errors = []
 
-        def generate_worker():
-            for i, chunk in enumerate(chunks):
-                try:
-                    mp3_data = tts_chunk(chunk)
-                    path = f"response_{i}.mp3"
-                    with open(path, "wb") as f:
-                        f.write(mp3_data)
-                    audio_queue.put(path)
-                except Exception as e:
-                    print(f"\n  TTS error on chunk {i}: {e}", flush=True)
-            gen_done.set()
+    def generate_worker():
+        for i, chunk in enumerate(chunks):
+            try:
+                mp3_data = tts_chunk(chunk)
+                path = f"response_{i}.mp3"
+                with open(path, "wb") as f:
+                    f.write(mp3_data)
+                audio_queue.put(path)
+            except Exception as e:
+                print(f"\n  TTS error on chunk {i}: {e}", flush=True)
+                errors.append(e)
+        gen_done.set()
 
-        threading.Thread(target=generate_worker, daemon=True).start()
+    threading.Thread(target=generate_worker, daemon=True).start()
 
+    first_path = None
+    while first_path is None:
+        try:
+            first_path = audio_queue.get(timeout=0.1)
+        except queue.Empty:
+            if gen_done.is_set() and audio_queue.empty():
+                break
+
+    if first_path is None:
+        if errors:
+            raise errors[-1]
+        return
+
+    if on_first_chunk_ready:
+        on_first_chunk_ready()
+
+    with _audio_lock:
+        play_audio_file(first_path)
         while True:
             try:
                 play_audio_file(audio_queue.get(timeout=0.1))
@@ -471,6 +533,177 @@ class IdleChatterTimer:
                         print(f"Idle chatter error: {e}", flush=True)
 
 
+# --- Audio Cues & Thinking Playback ---
+
+# Tone definitions: list of (frequency_hz, duration_sec) pairs; freq=0 inserts silence.
+_CUE_TONES = {
+    "start": [(523.25, 0.055), (0.0, 0.010), (783.99, 0.075)],   # Rising C5 -> G5
+    "stop": [(659.25, 0.050), (0.0, 0.010), (523.25, 0.060)],    # Crisp confirmation E5 -> C5
+    "error": [(329.63, 0.095), (0.0, 0.025), (261.63, 0.140)],   # Low descending E4 -> C4
+}
+
+
+def _synthesize_cue_wav(path, notes, sample_rate=48000, volume=None):
+    """Synthesize a mono 16-bit PCM tone chime WAV using numpy and wave."""
+    vol = CUE_VOLUME if volume is None else volume
+    vol = max(0.0, min(1.0, float(vol)))
+    segments = []
+    fade_samples = int(sample_rate * 0.008)
+
+    for freq, dur in notes:
+        n_samples = max(1, int(round(sample_rate * dur)))
+        if freq <= 0.0:
+            segments.append(np.zeros(n_samples, dtype=np.float32))
+            continue
+        t = np.arange(n_samples, dtype=np.float32) / float(sample_rate)
+        tone = np.sin(2.0 * np.pi * freq * t).astype(np.float32) * vol
+        fade = min(fade_samples, n_samples // 2)
+        if fade > 0:
+            ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+            tone[:fade] *= ramp
+            tone[-fade:] *= ramp[::-1]
+        segments.append(tone)
+
+    audio = np.concatenate(segments) if segments else np.zeros(1, dtype=np.float32)
+    save_wav(str(path), audio, sample_rate)
+
+
+def _ensure_cue_wav(name):
+    """Return path to a cached synthesized cue WAV for 'start', 'stop', or 'error'."""
+    if name not in _CUE_TONES:
+        raise ValueError(f"Unknown audio cue: {name!r}")
+    vol = max(0.0, min(1.0, float(CUE_VOLUME)))
+    cache_key = (name, round(vol, 4))
+    with _cue_cache_lock:
+        cached = _cue_wav_cache.get(cache_key)
+        if cached and Path(cached).exists():
+            return cached
+        cue_dir = Path(tempfile.gettempdir()) / "talking-flower-cues"
+        cue_dir.mkdir(parents=True, exist_ok=True)
+        wav_path = cue_dir / f"cue_{name}_{int(round(vol * 1000))}.wav"
+        _synthesize_cue_wav(wav_path, _CUE_TONES[name], volume=vol)
+        _cue_wav_cache[cache_key] = str(wav_path)
+        return str(wav_path)
+
+
+def play_cue(name):
+    """Play a synthesized audio cue synchronously under _audio_lock."""
+    if not AUDIO_CUES_ENABLED or CUE_VOLUME <= 0.0:
+        return
+    try:
+        wav_path = _ensure_cue_wav(name)
+        with _audio_lock:
+            play_audio_file(wav_path)
+    except Exception as e:
+        print(f"Audio cue error ({name}): {e}", flush=True)
+
+
+def play_cue_async(name):
+    """Play a synthesized audio cue in a background thread under _audio_lock."""
+    if not AUDIO_CUES_ENABLED or CUE_VOLUME <= 0.0:
+        return None
+    t = threading.Thread(target=play_cue, args=(name,), daemon=True)
+    t.start()
+    return t
+
+
+def resolve_thinking_dir(thinking_dir=None):
+    """Resolve thinking sounds directory from THINKING_DIR with bundled fallback."""
+    candidate = Path(thinking_dir) if thinking_dir else THINKING_DIR
+    if candidate.is_dir() and any(candidate.glob("*.wav")):
+        return candidate
+    if BUNDLED_THINKING_DIR.is_dir() and any(BUNDLED_THINKING_DIR.glob("*.wav")):
+        return BUNDLED_THINKING_DIR
+    return candidate
+
+
+class ThinkingPlayer:
+    """Plays a random thinking WAV in the background during cloud waits.
+
+    Waits for a grace delay before starting playback so fast responses are not
+    interrupted. Respects _audio_lock and stops cleanly before reply audio starts.
+    """
+
+    def __init__(self, delay=None, thinking_dir=None):
+        self._delay = THINKING_DELAY if delay is None else max(0.0, float(delay))
+        self._thinking_dir = thinking_dir
+        self._stop_event = threading.Event()
+        self._proc_lock = threading.Lock()
+        self._proc = None
+        self._thread = None
+
+    def start(self):
+        if not THINKING_SOUNDS_ENABLED:
+            return False
+        directory = resolve_thinking_dir(self._thinking_dir)
+        sounds = sorted(directory.glob("*.wav")) if directory.is_dir() else []
+        if not sounds:
+            return False
+        wav_path = str(random.choice(sounds))
+        self._thread = threading.Thread(target=self._run, args=(wav_path,), daemon=True)
+        self._thread.start()
+        return True
+
+    def _run(self, wav_path):
+        if self._stop_event.wait(timeout=self._delay):
+            return
+
+        acquired = False
+        while not self._stop_event.is_set():
+            if _audio_lock.acquire(timeout=0.05):
+                acquired = True
+                break
+        if not acquired:
+            return
+
+        try:
+            if self._stop_event.is_set():
+                return
+            proc = start_audio_process(wav_path)
+            if proc is None:
+                return
+            with self._proc_lock:
+                if self._stop_event.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=0.5)
+                    return
+                self._proc = proc
+            proc.wait()
+        except Exception as e:
+            print(f"Thinking audio error: {e}", flush=True)
+        finally:
+            with self._proc_lock:
+                self._proc = None
+            _audio_lock.release()
+
+    def stop(self):
+        self._stop_event.set()
+        with self._proc_lock:
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        if (
+            self._thread is not None
+            and self._thread.is_alive()
+            and threading.current_thread() is not self._thread
+        ):
+            self._thread.join(timeout=1.5)
+
+
 # --- Button Sounds ---
 
 def play_random_sound(directory):
@@ -498,6 +731,7 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
 
     if audio.size == 0:
         print(" No audio captured.")
+        play_cue("error")
         return
 
     duration = audio.size / actual_rate
@@ -506,44 +740,61 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
 
     if duration < MIN_SPEECH_DURATION:
         print(" Too short, skipping.")
+        play_cue("error")
         return
     if peak < 0.01:
         print(" Too quiet, skipping.")
+        play_cue("error")
         return
 
     if actual_rate != SAMPLE_RATE:
         audio = resample(audio, actual_rate, SAMPLE_RATE)
     save_wav("last_input.wav", audio, SAMPLE_RATE)
 
-    print(" Transcribing...", end=" ", flush=True)
+    thinking = ThinkingPlayer()
+    thinking.start()
     try:
-        text = transcribe("last_input.wav")
-    except Exception as e:
-        print(f"error: {e}")
-        return
-    print(f'You: "{text}"')
+        print(" Transcribing...", end=" ", flush=True)
+        try:
+            text = transcribe("last_input.wav")
+        except Exception as e:
+            print(f"error: {e}")
+            thinking.stop()
+            play_cue("error")
+            return
+        print(f'You: "{text}"')
 
-    if not text or len(text) < 2:
-        print(" Empty transcript, skipping.")
-        return
+        if not text or len(text) < 2:
+            print(" Empty transcript, skipping.")
+            thinking.stop()
+            play_cue("error")
+            return
 
-    print(" Thinking...", end=" ", flush=True)
-    try:
-        reply = ask_picoclaw(text, session=session)
-    except Exception as e:
-        print(f"error: {e}")
-        return
-    print(f'Flowey: "{reply}"')
+        print(" Thinking...", end=" ", flush=True)
+        try:
+            reply = ask_picoclaw(text, session=session)
+        except Exception as e:
+            print(f"error: {e}")
+            thinking.stop()
+            play_cue("error")
+            return
+        print(f'Flowey: "{reply}"')
 
-    if not reply or reply == "[no response]":
-        print(" No response.")
-        return
+        if not reply or reply == "[no response]":
+            print(" No response.")
+            thinking.stop()
+            play_cue("error")
+            return
 
-    print(" Speaking...", flush=True)
-    try:
-        speak_and_play(reply)
-    except Exception as e:
-        print(f" TTS error: {e}")
+        print(" Speaking...", flush=True)
+        try:
+            speak_and_play(reply, on_first_chunk_ready=thinking.stop)
+        except Exception as e:
+            print(f" TTS error: {e}")
+            thinking.stop()
+            play_cue("error")
+    finally:
+        thinking.stop()
 
 
 # --- Input Modes ---
