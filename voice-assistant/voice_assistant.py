@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Talking Flower Voice Assistant — press a button, talk, get a response."""
 
+import inspect
 import os
 import queue
 import random
@@ -8,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import wave
@@ -59,8 +61,8 @@ INDICATORS_DIR = Path(os.getenv("INDICATORS_DIR", str(Path.home() / ".picoclaw/w
 
 INPUT_FALLBACK_RATES = [16000, 48000, 44100, 32000, 8000]
 
-# Serializes all audio output so idle chatter, quips, indicators, and replies
-# never overlap or trigger concurrent ElevenLabs calls.
+# Serializes speaker playback so idle chatter, quips, indicators, and replies
+# never overlap on the audio output device.
 _audio_lock = threading.Lock()
 
 
@@ -365,49 +367,93 @@ def play_audio_file(path):
         subprocess.run(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path])
 
 
+def _remove_audio_temp_files(mp3_path):
+    """Remove a synthesized MP3 temp file and any ffmpeg fallback WAV sibling."""
+    for path in (mp3_path, mp3_path.replace(".mp3", ".wav")):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
 def speak_and_play(text):
-    with _audio_lock:
-        chunks = split_sentences(text)
+    chunks = split_sentences(text)
 
-        if len(chunks) == 1:
-            mp3_data = tts_chunk(chunks[0])
-            with open("response_0.mp3", "wb") as f:
+    if len(chunks) == 1:
+        mp3_data = tts_chunk(chunks[0])
+        with tempfile.TemporaryDirectory(prefix="talking_flower_tts_") as tmp_dir:
+            path = os.path.join(tmp_dir, "response_0.mp3")
+            with open(path, "wb") as f:
                 f.write(mp3_data)
-            play_audio_file("response_0.mp3")
-            return
-
-        audio_queue = queue.Queue()
-        gen_done = threading.Event()
-
-        def generate_worker():
-            for i, chunk in enumerate(chunks):
-                try:
-                    mp3_data = tts_chunk(chunk)
-                    path = f"response_{i}.mp3"
-                    with open(path, "wb") as f:
-                        f.write(mp3_data)
-                    audio_queue.put(path)
-                except Exception as e:
-                    print(f"\n  TTS error on chunk {i}: {e}", flush=True)
-            gen_done.set()
-
-        threading.Thread(target=generate_worker, daemon=True).start()
-
-        while True:
             try:
-                play_audio_file(audio_queue.get(timeout=0.1))
-            except queue.Empty:
-                if gen_done.is_set() and audio_queue.empty():
-                    break
+                with _audio_lock:
+                    play_audio_file(path)
+            finally:
+                _remove_audio_temp_files(path)
+        return
+
+    audio_queue = queue.Queue()
+    gen_done = threading.Event()
+    stop_gen = threading.Event()
+
+    with tempfile.TemporaryDirectory(prefix="talking_flower_tts_") as tmp_dir:
+        def generate_worker():
+            try:
+                for i, chunk in enumerate(chunks):
+                    if stop_gen.is_set():
+                        break
+                    try:
+                        mp3_data = tts_chunk(chunk)
+                        if stop_gen.is_set():
+                            break
+                        path = os.path.join(tmp_dir, f"response_{i}.mp3")
+                        with open(path, "wb") as f:
+                            f.write(mp3_data)
+                        audio_queue.put(path)
+                    except Exception as e:
+                        print(f"\n  TTS error on chunk {i}: {e}", flush=True)
+            finally:
+                gen_done.set()
+
+        worker = threading.Thread(target=generate_worker, daemon=True)
+        worker.start()
+
+        try:
+            while True:
+                try:
+                    path = audio_queue.get(timeout=0.1)
+                except queue.Empty:
+                    if gen_done.is_set() and audio_queue.empty():
+                        break
+                    continue
+                try:
+                    with _audio_lock:
+                        play_audio_file(path)
+                finally:
+                    _remove_audio_temp_files(path)
+        finally:
+            stop_gen.set()
+            worker.join()
 
 
-def speak(text):
+def speak(text, cancel_check=None):
     """Convenience: TTS and play a single string."""
-    with _audio_lock:
-        mp3_data = tts_chunk(text)
-        with open("speak_tmp.mp3", "wb") as f:
+    if cancel_check and cancel_check():
+        return
+    mp3_data = tts_chunk(text)
+    if cancel_check and cancel_check():
+        return
+    with tempfile.TemporaryDirectory(prefix="talking_flower_tts_") as tmp_dir:
+        path = os.path.join(tmp_dir, "speak.mp3")
+        with open(path, "wb") as f:
             f.write(mp3_data)
-        play_audio_file("speak_tmp.mp3")
+        try:
+            with _audio_lock:
+                if cancel_check and cancel_check():
+                    return
+                play_audio_file(path)
+        finally:
+            _remove_audio_temp_files(path)
 
 
 # --- Idle Chatter ---
@@ -430,13 +476,33 @@ def get_time_greeting():
         return None
 
 
+def _accepts_cancel_check(speak_fn):
+    """Return True if speak_fn accepts a `cancel_check` keyword argument."""
+    try:
+        sig = inspect.signature(speak_fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "cancel_check" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 class IdleChatterTimer:
     """Speaks random lines when idle. Resets on any interaction."""
 
     def __init__(self, speak_fn):
         self._speak = speak_fn
+        self._supports_cancel_check = _accepts_cancel_check(speak_fn)
         self._stop = threading.Event()
         self._reset = threading.Event()
+        self._gen_lock = threading.Lock()
+        self._generation = 0
         self._thread = None
 
     def start(self):
@@ -444,29 +510,47 @@ class IdleChatterTimer:
         self._thread.start()
 
     def reset(self):
-        self._reset.set()
+        with self._gen_lock:
+            self._generation += 1
+            self._reset.set()
 
     def stop(self):
-        self._stop.set()
+        with self._gen_lock:
+            self._generation += 1
+            self._stop.set()
 
     def _loop(self):
         import random
         while not self._stop.is_set():
+            with self._gen_lock:
+                if self._stop.is_set():
+                    return
+                self._reset.clear()
+                gen = self._generation
+
             wait = random.randint(IDLE_INTERVAL_MIN * 60, IDLE_INTERVAL_MAX * 60)
             # Wait, but break early if reset or stopped
             for _ in range(wait):
                 if self._stop.is_set():
                     return
                 if self._reset.is_set():
-                    self._reset.clear()
                     break
                 time.sleep(1)
             else:
                 # Timer expired without reset — say something
+                def is_stale(expected_gen=gen):
+                    with self._gen_lock:
+                        return self._stop.is_set() or self._generation != expected_gen
+
+                if is_stale():
+                    continue
                 line = get_idle_line()
-                if line:
+                if line and not is_stale():
                     try:
-                        self._speak(line)
+                        if self._supports_cancel_check:
+                            self._speak(line, cancel_check=is_stale)
+                        else:
+                            self._speak(line)
                     except Exception as e:
                         print(f"Idle chatter error: {e}", flush=True)
 
