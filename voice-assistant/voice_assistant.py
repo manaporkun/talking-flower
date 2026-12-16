@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Talking Flower Voice Assistant — press a button, talk, get a response."""
 
+import hashlib
+import json
 import os
 import queue
 import random
@@ -8,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import wave
@@ -330,6 +333,10 @@ def split_sentences(text):
     return chunks if chunks else [text.strip()]
 
 
+TTS_VOICE_SETTINGS = {"stability": 0.5, "similarity_boost": 0.75}
+CHATTER_DIR = None  # Optional override; defaults to idle_chatter.CHATTER_DIR
+
+
 def tts_chunk(text):
     r = requests.post(
         f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}",
@@ -341,7 +348,7 @@ def tts_chunk(text):
         json={
             "text": text,
             "model_id": ELEVENLABS_MODEL_ID,
-            "voice_settings": {"stability": 0.5, "similarity_boost": 0.75},
+            "voice_settings": TTS_VOICE_SETTINGS,
         },
         timeout=120,
     )
@@ -401,10 +408,79 @@ def speak_and_play(text):
                     break
 
 
-def speak(text):
-    """Convenience: TTS and play a single string."""
+def _get_chatter_dir():
+    """Return the disk cache directory for static TTS audio."""
+    if CHATTER_DIR is not None:
+        return Path(CHATTER_DIR)
+    try:
+        import idle_chatter
+        return Path(idle_chatter.CHATTER_DIR)
+    except ImportError:
+        return Path(__file__).parent / "chatter_cache"
+
+
+def _tts_cache_key(text):
+    """Compute a deterministic SHA-256 cache key for static TTS audio."""
+    payload = json.dumps(
+        {
+            "voice_id": ELEVENLABS_VOICE_ID,
+            "model_id": ELEVENLABS_MODEL_ID,
+            "voice_settings": TTS_VOICE_SETTINGS,
+            "text": text,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def speak(text, use_cache=True):
+    """Convenience: TTS and play a single string, optionally using disk cache."""
     with _audio_lock:
-        mp3_data = tts_chunk(text)
+        if use_cache:
+            cache_dir = _get_chatter_dir()
+            cache_path = cache_dir / f"{_tts_cache_key(text)}.mp3"
+            try:
+                if cache_path.is_file() and cache_path.stat().st_size > 0:
+                    play_audio_file(str(cache_path))
+                    return
+            except OSError as e:
+                print(f"Warning: TTS cache read failed ({cache_path}): {e}", file=sys.stderr)
+
+            mp3_data = tts_chunk(text)
+            if mp3_data:
+                cached_ok = False
+                tmp_path = None
+                try:
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                    fd, tmp_name = tempfile.mkstemp(
+                        dir=str(cache_dir),
+                        prefix=f".{cache_path.stem}.",
+                        suffix=".tmp",
+                    )
+                    tmp_path = Path(tmp_name)
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(mp3_data)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp_path, cache_path)
+                    tmp_path = None
+                    cached_ok = True
+                except OSError as e:
+                    print(f"Warning: TTS cache write failed ({cache_path}): {e}", file=sys.stderr)
+                finally:
+                    if tmp_path is not None:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
+                if cached_ok:
+                    play_audio_file(str(cache_path))
+                    return
+        else:
+            mp3_data = tts_chunk(text)
+
         with open("speak_tmp.mp3", "wb") as f:
             f.write(mp3_data)
         play_audio_file("speak_tmp.mp3")
