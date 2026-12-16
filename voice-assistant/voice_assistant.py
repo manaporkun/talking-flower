@@ -54,8 +54,18 @@ IDLE_INTERVAL_MAX = int(os.getenv("IDLE_INTERVAL_MAX", "15"))
 
 HOLD_THRESHOLD = float(os.getenv("HOLD_THRESHOLD", "0.3"))
 TAP_WINDOW = float(os.getenv("TAP_WINDOW", "0.4"))
-QUIPS_DIR = Path(os.getenv("QUIPS_DIR", str(Path.home() / ".picoclaw/workspace/skills/flowey-telegram-voice/quips_wav")))
-INDICATORS_DIR = Path(os.getenv("INDICATORS_DIR", str(Path.home() / ".picoclaw/workspace/skills/flowey-telegram-voice/indicators_wav")))
+SOUNDS_DIR = Path(__file__).resolve().parent / "sounds"
+
+
+def _resolve_sound_dir(env_var, default_dir):
+    raw = os.getenv(env_var, "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return default_dir
+
+
+QUIPS_DIR = _resolve_sound_dir("QUIPS_DIR", SOUNDS_DIR / "quips")
+INDICATORS_DIR = _resolve_sound_dir("INDICATORS_DIR", SOUNDS_DIR / "indicators")
 
 INPUT_FALLBACK_RATES = [16000, 48000, 44100, 32000, 8000]
 
@@ -82,6 +92,12 @@ def validate_config():
         for e in errors:
             print(f"  - {e}", file=sys.stderr)
         sys.exit(1)
+
+    for label, sound_dir in (("QUIPS_DIR", QUIPS_DIR), ("INDICATORS_DIR", INDICATORS_DIR)):
+        if not sound_dir.is_dir():
+            print(f"Warning: {label} directory does not exist: {sound_dir}", file=sys.stderr)
+        elif not any(sound_dir.glob("*.wav")):
+            print(f"Warning: {label} contains no WAV files: {sound_dir}", file=sys.stderr)
 
 
 # --- Audio Device Detection ---
@@ -475,19 +491,26 @@ class IdleChatterTimer:
 
 def play_random_sound(directory):
     """Play a random WAV from a directory."""
-    import glob as _glob
-    sounds = _glob.glob(str(Path(directory) / "*.wav"))
-    if sounds:
-        with _audio_lock:
-            play_audio_file(random.choice(sounds))
+    sound_dir = Path(directory)
+    if not sound_dir.is_dir():
+        print(f"Warning: sound directory does not exist: {sound_dir}", file=sys.stderr)
+        return
+    sounds = sorted(sound_dir.glob("*.wav"))
+    if not sounds:
+        print(f"Warning: no WAV files found in {sound_dir}", file=sys.stderr)
+        return
+    with _audio_lock:
+        play_audio_file(str(random.choice(sounds)))
 
 
 def play_indicator(name):
     """Play a named indicator sound (e.g. 'chatter_on', 'memory_cleared')."""
     path = INDICATORS_DIR / f"{name}.wav"
-    if path.exists():
-        with _audio_lock:
-            play_audio_file(str(path))
+    if not path.is_file():
+        print(f"Warning: indicator sound not found: {path}", file=sys.stderr)
+        return
+    with _audio_lock:
+        play_audio_file(str(path))
 
 
 # --- Conversation Turn ---
