@@ -226,7 +226,7 @@ def resample(audio, src_rate, dst_rate):
     if src_rate == dst_rate or audio.size == 0:
         return audio
     duration = audio.shape[0] / float(src_rate)
-    dst_len = max(1, int(round(duration * dst_rate)))
+    dst_len = max(1, round(duration * dst_rate))
     src_x = np.linspace(0, duration, num=audio.shape[0], endpoint=False)
     dst_x = np.linspace(0, duration, num=dst_len, endpoint=False)
     return np.interp(dst_x, src_x, audio).astype(np.float32)
@@ -475,11 +475,10 @@ class IdleChatterTimer:
 
 def play_random_sound(directory):
     """Play a random WAV from a directory."""
-    import glob as _glob
-    sounds = _glob.glob(str(Path(directory) / "*.wav"))
+    sounds = list(Path(directory).glob("*.wav"))
     if sounds:
         with _audio_lock:
-            play_audio_file(random.choice(sounds))
+            play_audio_file(str(random.choice(sounds)))
 
 
 def play_indicator(name):
