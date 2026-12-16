@@ -34,9 +34,9 @@ OPENAI_TRANSCRIBE_LANGUAGE = os.getenv("OPENAI_TRANSCRIBE_LANGUAGE", "en")
 STT_PROVIDER = os.getenv("STT_PROVIDER", "elevenlabs")
 SAMPLE_RATE = int(os.getenv("SAMPLE_RATE", "16000"))
 INPUT_DEVICE_HINT = os.getenv("INPUT_DEVICE_HINT", "USB")
-OUTPUT_DEVICE_HINT = os.getenv("OUTPUT_DEVICE_HINT", "USB")
+OUTPUT_DEVICE_HINT = os.getenv("OUTPUT_DEVICE_HINT", "MAX98357A")
 
-PICOCLAW_BIN = os.getenv("PICOCLAW_BIN", os.path.expanduser("~/picoclaw"))
+PICOCLAW_BIN = os.path.expanduser(os.getenv("PICOCLAW_BIN") or "~/picoclaw")
 PICOCLAW_MODEL = os.getenv("PICOCLAW_MODEL", "kimi-turbo")
 PICOCLAW_SESSION = os.getenv("PICOCLAW_SESSION", "voice:assistant")
 
@@ -54,8 +54,10 @@ IDLE_INTERVAL_MAX = int(os.getenv("IDLE_INTERVAL_MAX", "15"))
 
 HOLD_THRESHOLD = float(os.getenv("HOLD_THRESHOLD", "0.3"))
 TAP_WINDOW = float(os.getenv("TAP_WINDOW", "0.4"))
-QUIPS_DIR = Path(os.getenv("QUIPS_DIR", str(Path.home() / ".picoclaw/workspace/skills/flowey-telegram-voice/quips_wav")))
-INDICATORS_DIR = Path(os.getenv("INDICATORS_DIR", str(Path.home() / ".picoclaw/workspace/skills/flowey-telegram-voice/indicators_wav")))
+_DEFAULT_QUIPS_DIR = Path(__file__).parent / "sounds" / "quips"
+_DEFAULT_INDICATORS_DIR = Path(__file__).parent / "sounds" / "indicators"
+QUIPS_DIR = Path(os.path.expanduser(os.getenv("QUIPS_DIR") or str(_DEFAULT_QUIPS_DIR)))
+INDICATORS_DIR = Path(os.path.expanduser(os.getenv("INDICATORS_DIR") or str(_DEFAULT_INDICATORS_DIR)))
 
 INPUT_FALLBACK_RATES = [16000, 48000, 44100, 32000, 8000]
 
@@ -83,6 +85,12 @@ def validate_config():
             print(f"  - {e}", file=sys.stderr)
         sys.exit(1)
 
+    for label, sound_dir in (("QUIPS_DIR", QUIPS_DIR), ("INDICATORS_DIR", INDICATORS_DIR)):
+        if not sound_dir.is_dir():
+            print(f"Warning: {label} directory not found: {sound_dir}", file=sys.stderr)
+        elif not any(sound_dir.glob("*.wav")):
+            print(f"Warning: {label} contains no WAV files: {sound_dir}", file=sys.stderr)
+
 
 # --- Audio Device Detection ---
 
@@ -101,11 +109,15 @@ def find_alsa_device_by_hint(hint, cmd="aplay"):
 
 
 def resolve_output_device():
-    """Find the ALSA output device by hint, falling back to default."""
-    dev = find_alsa_device_by_hint(OUTPUT_DEVICE_HINT, cmd="aplay")
-    if dev:
-        return dev
-    return os.getenv("OUTPUT_DEVICE", "default")
+    """Use explicit OUTPUT_DEVICE if set, else match OUTPUT_DEVICE_HINT, else 'default'."""
+    explicit = os.getenv("OUTPUT_DEVICE", "").strip()
+    if explicit:
+        return explicit
+    if OUTPUT_DEVICE_HINT:
+        dev = find_alsa_device_by_hint(OUTPUT_DEVICE_HINT, cmd="aplay")
+        if dev:
+            return dev
+    return "default"
 
 
 def resolve_input_device():
@@ -477,17 +489,21 @@ def play_random_sound(directory):
     """Play a random WAV from a directory."""
     import glob as _glob
     sounds = _glob.glob(str(Path(directory) / "*.wav"))
-    if sounds:
-        with _audio_lock:
-            play_audio_file(random.choice(sounds))
+    if not sounds:
+        print(f"Warning: no WAV files found in {directory}", file=sys.stderr)
+        return
+    with _audio_lock:
+        play_audio_file(random.choice(sounds))
 
 
 def play_indicator(name):
     """Play a named indicator sound (e.g. 'chatter_on', 'memory_cleared')."""
     path = INDICATORS_DIR / f"{name}.wav"
-    if path.exists():
-        with _audio_lock:
-            play_audio_file(str(path))
+    if not path.exists():
+        print(f"Warning: indicator sound not found: {path}", file=sys.stderr)
+        return
+    with _audio_lock:
+        play_audio_file(str(path))
 
 
 # --- Conversation Turn ---

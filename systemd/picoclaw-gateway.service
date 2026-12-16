@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=pi
+User=__USER__
 WorkingDirectory=%h/.picoclaw/workspace
 ExecStart=%h/picoclaw gateway
 Restart=on-failure
