@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Talking Flower Voice Assistant — press a button, talk, get a response."""
 
+import json
 import os
 import queue
 import random
@@ -8,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import wave
@@ -56,6 +58,9 @@ HOLD_THRESHOLD = float(os.getenv("HOLD_THRESHOLD", "0.3"))
 TAP_WINDOW = float(os.getenv("TAP_WINDOW", "0.4"))
 QUIPS_DIR = Path(os.getenv("QUIPS_DIR", str(Path.home() / ".picoclaw/workspace/skills/flowey-telegram-voice/quips_wav")))
 INDICATORS_DIR = Path(os.getenv("INDICATORS_DIR", str(Path.home() / ".picoclaw/workspace/skills/flowey-telegram-voice/indicators_wav")))
+STATE_FILE = Path(os.path.expanduser(
+    os.getenv("STATE_FILE") or str(Path.home() / ".picoclaw/workspace/voice_assistant_state.json")
+))
 
 INPUT_FALLBACK_RATES = [16000, 48000, 44100, 32000, 8000]
 
@@ -82,6 +87,72 @@ def validate_config():
         for e in errors:
             print(f"  - {e}", file=sys.stderr)
         sys.exit(1)
+
+
+# --- State Persistence ---
+
+def load_state():
+    """Load persisted gesture state (session, idle_chatter_on) with .env defaults."""
+    session = PICOCLAW_SESSION
+    idle_chatter_on = IDLE_CHATTER
+
+    if not STATE_FILE.exists():
+        return session, idle_chatter_on
+
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"Warning: failed to load state from {STATE_FILE}: {e}", file=sys.stderr)
+        return session, idle_chatter_on
+
+    if not isinstance(data, dict):
+        print(f"Warning: invalid state format in {STATE_FILE}; using defaults", file=sys.stderr)
+        return session, idle_chatter_on
+
+    raw_session = data.get("session")
+    if isinstance(raw_session, str) and raw_session.strip():
+        session = raw_session
+    elif "session" in data:
+        print(f"Warning: invalid 'session' in {STATE_FILE}; using default", file=sys.stderr)
+
+    raw_chatter = data.get("idle_chatter_on")
+    if isinstance(raw_chatter, bool):
+        idle_chatter_on = raw_chatter
+    elif "idle_chatter_on" in data:
+        print(f"Warning: invalid 'idle_chatter_on' in {STATE_FILE}; using default", file=sys.stderr)
+
+    return session, idle_chatter_on
+
+
+def save_state(session, idle_chatter_on):
+    """Persist gesture state atomically to STATE_FILE."""
+    tmp_path = None
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            dir=STATE_FILE.parent,
+            prefix=f".{STATE_FILE.name}.",
+            suffix=".tmp",
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(
+                {"session": session, "idle_chatter_on": bool(idle_chatter_on)},
+                f,
+                indent=2,
+            )
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, STATE_FILE)
+        tmp_path = None
+    except OSError as e:
+        print(f"Error: failed to save state to {STATE_FILE}: {e}", file=sys.stderr)
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 # --- Audio Device Detection ---
@@ -579,8 +650,7 @@ def run_gpio_mode(dev_idx, rate):
     print(f"GPIO mode: pin {GPIO_BUTTON_PIN}")
     print("  Hold=speak | Tap=quip | 2x=toggle chatter | 3x=reset memory\n")
 
-    session = PICOCLAW_SESSION
-    idle_chatter_on = IDLE_CHATTER
+    session, idle_chatter_on = load_state()
 
     # Time-aware startup greeting
     greeting = STARTUP_MESSAGE or get_time_greeting()
@@ -632,10 +702,12 @@ def run_gpio_mode(dev_idx, rate):
                     if chatter:
                         chatter.stop()
                         chatter = None
+                save_state(session, idle_chatter_on)
                 play_indicator("chatter_on" if idle_chatter_on else "chatter_off")
             elif taps >= 3:
                 session = f"voice:{int(time.time())}"
                 print(f" Triple-tap — memory cleared (new session: {session})")
+                save_state(session, idle_chatter_on)
                 play_indicator("memory_cleared")
             continue
 
@@ -654,6 +726,8 @@ def run_keyboard_mode(dev_idx, rate):
 
     print("Keyboard mode: press SPACE to talk, 'q' to quit.\n")
 
+    session, idle_chatter_on = load_state()
+
     # Time-aware startup greeting
     greeting = STARTUP_MESSAGE or get_time_greeting()
     if greeting:
@@ -664,7 +738,7 @@ def run_keyboard_mode(dev_idx, rate):
 
     # Start idle chatter
     chatter = None
-    if IDLE_CHATTER:
+    if idle_chatter_on:
         chatter = IdleChatterTimer(speak)
         chatter.start()
 
@@ -680,7 +754,7 @@ def run_keyboard_mode(dev_idx, rate):
                 if chatter:
                     chatter.reset()
                 termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
-                handle_turn(dev_idx, rate)
+                handle_turn(dev_idx, rate, session=session)
                 print("\n[SPACE] to speak, [q] to quit\n")
                 tty.setraw(sys.stdin.fileno())
     except KeyboardInterrupt:
