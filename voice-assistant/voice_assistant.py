@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Talking Flower Voice Assistant — press a button, talk, get a response."""
 
+import hashlib
 import os
 import queue
 import random
@@ -8,9 +9,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import wave
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -52,6 +55,29 @@ IDLE_CHATTER = os.getenv("IDLE_CHATTER", "1").lower() not in ("0", "false", "no"
 IDLE_INTERVAL_MIN = int(os.getenv("IDLE_INTERVAL_MIN", "5"))
 IDLE_INTERVAL_MAX = int(os.getenv("IDLE_INTERVAL_MAX", "15"))
 
+_QUIET_HOURS_DISABLED_VALUES = ("", "off", "none", "false", "disabled")
+_UNSET = object()
+
+
+def _parse_quiet_hour(raw_value, var_name):
+    """Parse an hour (0-23) or disabled token for quiet hours config."""
+    text = str(raw_value).strip()
+    if text.lower() in _QUIET_HOURS_DISABLED_VALUES:
+        return None, None
+    try:
+        hour = int(text)
+    except ValueError:
+        return None, f"{var_name} must be an integer hour (0-23) or empty/off to disable, got {raw_value!r}"
+    if not 0 <= hour <= 23:
+        return None, f"{var_name} must be between 0 and 23, got {hour}"
+    return hour, None
+
+
+IDLE_QUIET_START_RAW = os.getenv("IDLE_QUIET_START", "22")
+IDLE_QUIET_END_RAW = os.getenv("IDLE_QUIET_END", "8")
+IDLE_QUIET_START, _ = _parse_quiet_hour(IDLE_QUIET_START_RAW, "IDLE_QUIET_START")
+IDLE_QUIET_END, _ = _parse_quiet_hour(IDLE_QUIET_END_RAW, "IDLE_QUIET_END")
+
 HOLD_THRESHOLD = float(os.getenv("HOLD_THRESHOLD", "0.3"))
 TAP_WINDOW = float(os.getenv("TAP_WINDOW", "0.4"))
 QUIPS_DIR = Path(os.getenv("QUIPS_DIR", str(Path.home() / ".picoclaw/workspace/skills/flowey-telegram-voice/quips_wav")))
@@ -77,6 +103,12 @@ def validate_config():
         errors.append(f"STT_PROVIDER must be 'elevenlabs' or 'openai', got {STT_PROVIDER!r}")
     if STT_PROVIDER == "openai" and not OPENAI_API_KEY:
         errors.append("STT_PROVIDER=openai but OPENAI_API_KEY is not set")
+    _, quiet_start_err = _parse_quiet_hour(IDLE_QUIET_START_RAW, "IDLE_QUIET_START")
+    if quiet_start_err:
+        errors.append(quiet_start_err)
+    _, quiet_end_err = _parse_quiet_hour(IDLE_QUIET_END_RAW, "IDLE_QUIET_END")
+    if quiet_end_err:
+        errors.append(quiet_end_err)
     if errors:
         print("Configuration errors:", file=sys.stderr)
         for e in errors:
@@ -401,9 +433,57 @@ def speak_and_play(text):
                     break
 
 
-def speak(text):
-    """Convenience: TTS and play a single string."""
+def get_chatter_cache_path(text, voice_id=None, model_id=None, cache_dir=None):
+    """Return deterministic MP3 cache path for static chatter and greetings."""
+    vid = ELEVENLABS_VOICE_ID if voice_id is None else voice_id
+    mid = ELEVENLABS_MODEL_ID if model_id is None else model_id
+    try:
+        from idle_chatter import CHATTER_DIR, get_chatter_cache_path as _get_path
+        target_dir = CHATTER_DIR if cache_dir is None else cache_dir
+        return _get_path(text, vid, mid, cache_dir=target_dir)
+    except ImportError:
+        target_dir = (Path(__file__).parent / "chatter_cache") if cache_dir is None else Path(cache_dir)
+        digest = hashlib.sha256(f"{vid}\0{mid}\0{text}".encode("utf-8")).hexdigest()
+        return target_dir / f"{digest}.mp3"
+
+
+def _write_file_atomic(target_path, data):
+    """Write bytes to a temp file in the same directory and atomically replace target_path."""
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def speak(text, use_cache=True):
+    """Convenience: TTS and play a single string, using disk cache by default."""
     with _audio_lock:
+        if use_cache:
+            cache_path = get_chatter_cache_path(text)
+            if not cache_path.exists() or cache_path.stat().st_size == 0:
+                mp3_data = tts_chunk(text)
+                _write_file_atomic(cache_path, mp3_data)
+            play_audio_file(str(cache_path))
+            return
         mp3_data = tts_chunk(text)
         with open("speak_tmp.mp3", "wb") as f:
             f.write(mp3_data)
@@ -411,6 +491,17 @@ def speak(text):
 
 
 # --- Idle Chatter ---
+
+def is_quiet_hours(now=None, start=_UNSET, end=_UNSET):
+    """Return True if local hour falls within configured quiet hours."""
+    quiet_start = IDLE_QUIET_START if start is _UNSET else start
+    quiet_end = IDLE_QUIET_END if end is _UNSET else end
+    if quiet_start is None or quiet_end is None or quiet_start == quiet_end:
+        return False
+    hour = (datetime.now() if now is None else now).hour
+    if quiet_start < quiet_end:
+        return quiet_start <= hour < quiet_end
+    return hour >= quiet_start or hour < quiet_end
 
 def get_idle_line():
     """Get a random idle chatter line."""
@@ -462,7 +553,9 @@ class IdleChatterTimer:
                     break
                 time.sleep(1)
             else:
-                # Timer expired without reset — say something
+                # Timer expired without reset — skip during quiet hours
+                if is_quiet_hours():
+                    continue
                 line = get_idle_line()
                 if line:
                     try:
