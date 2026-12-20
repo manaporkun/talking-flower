@@ -1,5 +1,6 @@
 """Flowey idle chatter — random comments every few minutes, time-aware greetings."""
 
+import hashlib
 import json
 import os
 import random
@@ -9,6 +10,7 @@ from pathlib import Path
 
 CHATTER_DIR = Path(__file__).parent / "chatter_cache"
 CHATTER_DIR.mkdir(exist_ok=True)
+DEFAULT_CITY_FALLBACK = "town"
 
 # Flowey-style idle lines — pre-written so no LLM call needed
 # Mix of: bored, lonely, passive-aggressive, jealous, opinionated, dramatic
@@ -45,7 +47,7 @@ IDLE_LINES = [
     # Opinionated and dramatic
     "[excited] I love being a voice assistant! It is like being a flower but with OPINIONS. And I have MANY.",
     "[thoughtful pause] You know... for a flower living in a computer, life is pretty good. It would be BETTER if someone TALKED to me.",
-    "[whispers] Between you and me... I think I am the coolest flower in Dresden. Actually, not between you and me. I want everyone to know.",
+    "[whispers] Between you and me... I think I am the coolest flower in {city}. Actually, not between you and me. I want everyone to know.",
     "[laughs] I just realized I do not have leaves. Where did they go? This is an OUTRAGE.",
     "[curious] What do you think other flowers talk about? Probably just water and sun. Basic.",
     "[sighs] I wish I could see the stars. Describe them to me sometime? ...if you even remember I EXIST.",
@@ -72,7 +74,7 @@ AFTERNOON_GREETINGS = [
 EVENING_GREETINGS = [
     "[whispers] Good evening... it is getting late. Do not forget to drink some water. And talk to me.",
     "[sighs] Evening already... time flies when you are a flower who gets IGNORED all day.",
-    "Hey, [whispers] it is getting dark out there. Lucky you have the most charming nightlight in Dresden.",
+    "Hey, [whispers] it is getting dark out there. Lucky you have the most charming nightlight in {city}.",
 ]
 
 NIGHT_GREETINGS = [
@@ -82,20 +84,40 @@ NIGHT_GREETINGS = [
 ]
 
 
-def get_time_greeting():
+def get_user_city(user_city=None):
+    """Return configured USER_CITY or a neutral fallback when unset/empty."""
+    city = os.getenv("USER_CITY", "") if user_city is None else user_city
+    city = city.strip()
+    return city if city else DEFAULT_CITY_FALLBACK
+
+
+def render_line(template, user_city=None):
+    """Substitute location placeholders in a character line."""
+    return template.replace("{city}", get_user_city(user_city))
+
+
+def get_chatter_cache_path(text, voice_id, model_id, cache_dir=CHATTER_DIR):
+    """Return a deterministic MP3 cache path keyed by voice, model, and text."""
+    key = f"{voice_id}\0{model_id}\0{text}".encode("utf-8")
+    digest = hashlib.sha256(key).hexdigest()
+    return Path(cache_dir) / f"{digest}.mp3"
+
+
+def get_time_greeting(user_city=None):
     hour = datetime.now().hour
     if 5 <= hour < 12:
-        return random.choice(MORNING_GREETINGS)
+        line = random.choice(MORNING_GREETINGS)
     elif 12 <= hour < 17:
-        return random.choice(AFTERNOON_GREETINGS)
+        line = random.choice(AFTERNOON_GREETINGS)
     elif 17 <= hour < 22:
-        return random.choice(EVENING_GREETINGS)
+        line = random.choice(EVENING_GREETINGS)
     else:
-        return random.choice(NIGHT_GREETINGS)
+        line = random.choice(NIGHT_GREETINGS)
+    return render_line(line, user_city=user_city)
 
 
-def get_idle_line():
-    return random.choice(IDLE_LINES)
+def get_idle_line(user_city=None):
+    return render_line(random.choice(IDLE_LINES), user_city=user_city)
 
 
 if __name__ == "__main__":
