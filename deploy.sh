@@ -19,5 +19,5 @@ cp $REPO_DIR/character/IDENTITY.md $WORKSPACE/IDENTITY.md
 echo "Syncing idle chatter module..."
 cp $REPO_DIR/voice-assistant/idle_chatter.py $SKILL_DIR/idle_chatter.py 2>/dev/null || true
 
-echo "Done! Restart voice-assistant to apply changes."
-echo "  sudo systemctl restart voice-assistant"
+echo "Done! Restart talking-flower to apply changes."
+echo "  sudo systemctl restart talking-flower"

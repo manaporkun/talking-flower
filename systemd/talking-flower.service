@@ -5,7 +5,7 @@ Wants=picoclaw-gateway.service
 
 [Service]
 Type=simple
-User=pi
+User=__USER__
 WorkingDirectory=%h/talking-flower/voice-assistant
 ExecStart=%h/talking-flower/voice-assistant/.venv/bin/python3 voice_assistant.py
 Environment=INPUT_MODE=gpio
