@@ -36,7 +36,7 @@ SAMPLE_RATE = int(os.getenv("SAMPLE_RATE", "16000"))
 INPUT_DEVICE_HINT = os.getenv("INPUT_DEVICE_HINT", "USB")
 OUTPUT_DEVICE_HINT = os.getenv("OUTPUT_DEVICE_HINT", "USB")
 
-PICOCLAW_BIN = os.getenv("PICOCLAW_BIN", os.path.expanduser("~/picoclaw"))
+PICOCLAW_BIN = os.path.expanduser(os.getenv("PICOCLAW_BIN") or "~/picoclaw")
 PICOCLAW_MODEL = os.getenv("PICOCLAW_MODEL", "kimi-turbo")
 PICOCLAW_SESSION = os.getenv("PICOCLAW_SESSION", "voice:assistant")
 
@@ -77,6 +77,12 @@ def validate_config():
         errors.append(f"STT_PROVIDER must be 'elevenlabs' or 'openai', got {STT_PROVIDER!r}")
     if STT_PROVIDER == "openai" and not OPENAI_API_KEY:
         errors.append("STT_PROVIDER=openai but OPENAI_API_KEY is not set")
+    picoclaw_bin = os.path.expanduser(PICOCLAW_BIN)
+    if not ((os.path.isfile(picoclaw_bin) and os.access(picoclaw_bin, os.X_OK)) or shutil.which(picoclaw_bin)):
+        errors.append(
+            f"PICOCLAW_BIN not found or not executable: {picoclaw_bin} "
+            "(install PicoClaw: https://github.com/sipeed/picoclaw)"
+        )
     if errors:
         print("Configuration errors:", file=sys.stderr)
         for e in errors:

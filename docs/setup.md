@@ -18,10 +18,10 @@ chmod +x scripts/*.sh
 
 ## Configure
 
+`./scripts/setup.sh` creates `voice-assistant/.env` from `.env.example` (without overwriting an existing `.env`). Edit it with your API keys and voice ID:
+
 ```bash
-cd voice-assistant
-cp .env.example .env
-nano .env
+nano voice-assistant/.env
 ```
 
 ## Set up the character
@@ -34,19 +34,29 @@ cp character/USER.md.example ~/.picoclaw/workspace/USER.md
 nano ~/.picoclaw/workspace/USER.md
 ```
 
+## Audio setup
+
+Before first playback on a Raspberry Pi Zero 2 W with a MAX98357A I2S amplifier, configure ALSA so audio doesn't clip, crackle, or pop:
+
+- **ALSA `softvol` + mono `dmix` (`~/.asoundrc`):** The Pi Zero 2 W over-amplifies I2S output and the toy speaker is mono. A `softvol` layer over mono `dmix` tames distortion and lets multiple streams share the amplifier.
+- **Background silence streamer:** Running `aplay -D speaker -f S16_LE -r 48000 -c 1 /dev/zero` in the background keeps the I2S clock active so the MAX98357A never powers down between phrases (preventing power-on/off pops).
+
+Follow the full `~/.asoundrc` configuration and silence streamer instructions in [Hardware Guide — ALSA Configuration](hardware.md#alsa-configuration-asoundrc).
+
 ## Run
 
+`./scripts/start.sh` starts the PicoClaw gateway automatically if it isn't already running, then launches the voice assistant:
+
 ```bash
-picoclaw gateway &
 ./scripts/start.sh
 ```
 
 ## Run on boot
 
+`./scripts/setup.sh` installs the systemd unit templates for your current Linux user. To install or update them at any time and enable boot startup:
+
 ```bash
-sudo cp systemd/picoclaw-gateway.service /etc/systemd/system/
-sudo cp systemd/talking-flower.service /etc/systemd/system/
-sudo systemctl daemon-reload
+./scripts/install-services.sh
 sudo systemctl enable picoclaw-gateway talking-flower
 sudo systemctl start picoclaw-gateway talking-flower
 ```
