@@ -225,11 +225,24 @@ def record_until_silence(device_idx, rate, stop_check=None):
 def resample(audio, src_rate, dst_rate):
     if src_rate == dst_rate or audio.size == 0:
         return audio
-    duration = audio.shape[0] / float(src_rate)
-    dst_len = max(1, int(round(duration * dst_rate)))
-    src_x = np.linspace(0, duration, num=audio.shape[0], endpoint=False)
-    dst_x = np.linspace(0, duration, num=dst_len, endpoint=False)
-    return np.interp(dst_x, src_x, audio).astype(np.float32)
+    n_src = audio.shape[0]
+    dst_len = max(1, int(round((n_src / float(src_rate)) * dst_rate)))
+    if n_src % dst_len == 0:
+        return np.ascontiguousarray(audio[::n_src // dst_len], dtype=np.float32)
+
+    out = np.empty(dst_len, dtype=np.float32)
+    scale = n_src / float(dst_len)
+    last_idx = n_src - 1
+    block_size = 16384
+    for start in range(0, dst_len, block_size):
+        end = min(start + block_size, dst_len)
+        pos = np.arange(start, end, dtype=np.float64) * scale
+        idx0 = np.minimum(np.floor(pos).astype(np.intp), last_idx)
+        idx1 = np.minimum(idx0 + 1, last_idx)
+        frac = (pos - idx0).astype(np.float32)
+        a0 = audio[idx0]
+        out[start:end] = a0 + frac * (audio[idx1] - a0)
+    return out
 
 
 def save_wav(path, audio, rate):
