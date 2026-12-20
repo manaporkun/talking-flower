@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Talking Flower Voice Assistant — press a button, talk, get a response."""
 
 import os
@@ -54,8 +53,21 @@ IDLE_INTERVAL_MAX = int(os.getenv("IDLE_INTERVAL_MAX", "15"))
 
 HOLD_THRESHOLD = float(os.getenv("HOLD_THRESHOLD", "0.3"))
 TAP_WINDOW = float(os.getenv("TAP_WINDOW", "0.4"))
-QUIPS_DIR = Path(os.getenv("QUIPS_DIR", str(Path.home() / ".picoclaw/workspace/skills/flowey-telegram-voice/quips_wav")))
-INDICATORS_DIR = Path(os.getenv("INDICATORS_DIR", str(Path.home() / ".picoclaw/workspace/skills/flowey-telegram-voice/indicators_wav")))
+QUIPS_DIR = Path(
+    os.getenv(
+        "QUIPS_DIR",
+        str(Path.home() / ".picoclaw/workspace/skills/flowey-telegram-voice/quips_wav"),
+    )
+)
+INDICATORS_DIR = Path(
+    os.getenv(
+        "INDICATORS_DIR",
+        str(
+            Path.home()
+            / ".picoclaw/workspace/skills/flowey-telegram-voice/indicators_wav"
+        ),
+    )
+)
 
 INPUT_FALLBACK_RATES = [16000, 48000, 44100, 32000, 8000]
 
@@ -66,6 +78,7 @@ _audio_lock = threading.Lock()
 
 # --- Config validation ---
 
+
 def validate_config():
     """Fail fast on missing/invalid config rather than mid-conversation."""
     errors = []
@@ -74,7 +87,9 @@ def validate_config():
     if not ELEVENLABS_VOICE_ID:
         errors.append("ELEVENLABS_VOICE_ID is not set")
     if STT_PROVIDER not in ("elevenlabs", "openai"):
-        errors.append(f"STT_PROVIDER must be 'elevenlabs' or 'openai', got {STT_PROVIDER!r}")
+        errors.append(
+            f"STT_PROVIDER must be 'elevenlabs' or 'openai', got {STT_PROVIDER!r}"
+        )
     if STT_PROVIDER == "openai" and not OPENAI_API_KEY:
         errors.append("STT_PROVIDER=openai but OPENAI_API_KEY is not set")
     if errors:
@@ -86,16 +101,19 @@ def validate_config():
 
 # --- Audio Device Detection ---
 
+
 def find_alsa_device_by_hint(hint, cmd="aplay"):
     """Find ALSA plughw device string by name hint. Survives reboots."""
     try:
-        result = subprocess.run([cmd, "-l"], capture_output=True, text=True)
+        result = subprocess.run(
+            [cmd, "-l"], capture_output=True, text=True, check=False
+        )
         for line in result.stdout.split("\n"):
             if "card" in line and hint.lower() in line.lower():
                 card = line.split("card ")[1].split(":")[0].strip()
                 device = line.split("device ")[1].split(":")[0].strip()
                 return f"plughw:{card},{device}"
-    except Exception as e:
+    except (OSError, subprocess.SubprocessError, IndexError) as e:
         print(f"ALSA device probe failed ({cmd}): {e}", file=sys.stderr)
     return None
 
@@ -124,12 +142,16 @@ def resolve_input_device():
 def find_working_rate(device_idx):
     for rate in INPUT_FALLBACK_RATES:
         try:
-            test = sd.InputStream(device=device_idx, samplerate=rate,
-                                  channels=1, dtype="float32")
+            test = sd.InputStream(
+                device=device_idx, samplerate=rate, channels=1, dtype="float32"
+            )
             test.close()
             return rate
-        except Exception:
-            continue
+        except (sd.PortAudioError, ValueError, OSError) as e:
+            print(
+                f"Sample rate {rate}Hz unavailable on device {device_idx}: {e}",
+                file=sys.stderr,
+            )
     raise RuntimeError("No supported sample rate found")
 
 
@@ -137,6 +159,7 @@ OUTPUT_DEVICE = resolve_output_device()
 
 
 # --- Recording ---
+
 
 def record_until_silence(device_idx, rate, stop_check=None):
     """Record audio. Stop on silence after speech, or when stop_check() is true."""
@@ -148,8 +171,13 @@ def record_until_silence(device_idx, rate, stop_check=None):
     def callback(indata, frame_count, time_info, status):
         q.put(indata.copy())
 
-    stream = sd.InputStream(device=device_idx, samplerate=rate,
-                            channels=1, dtype="float32", callback=callback)
+    stream = sd.InputStream(
+        device=device_idx,
+        samplerate=rate,
+        channels=1,
+        dtype="float32",
+        callback=callback,
+    )
     stream.start()
 
     start_time = time.monotonic()
@@ -222,11 +250,12 @@ def record_until_silence(device_idx, rate, stop_check=None):
 
 # --- Audio Helpers ---
 
+
 def resample(audio, src_rate, dst_rate):
     if src_rate == dst_rate or audio.size == 0:
         return audio
     duration = audio.shape[0] / float(src_rate)
-    dst_len = max(1, int(round(duration * dst_rate)))
+    dst_len = max(1, round(duration * dst_rate))
     src_x = np.linspace(0, duration, num=audio.shape[0], endpoint=False)
     dst_x = np.linspace(0, duration, num=dst_len, endpoint=False)
     return np.interp(dst_x, src_x, audio).astype(np.float32)
@@ -242,6 +271,7 @@ def save_wav(path, audio, rate):
 
 
 # --- STT ---
+
 
 def transcribe_elevenlabs(wav_path):
     with open(wav_path, "rb") as f:
@@ -266,7 +296,8 @@ def transcribe_openai(wav_path):
             "https://api.openai.com/v1/audio/transcriptions",
             headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
             files={"file": (Path(wav_path).name, f, "audio/wav")},
-            data=data, timeout=120,
+            data=data,
+            timeout=120,
         )
     if not r.ok:
         raise RuntimeError(f"OpenAI STT: {r.status_code} {r.text}")
@@ -281,11 +312,23 @@ def transcribe(wav_path):
 
 # --- LLM ---
 
+
 def ask_picoclaw(message, session=None):
     result = subprocess.run(
-        [PICOCLAW_BIN, "agent", "-m", message,
-         "--model", PICOCLAW_MODEL, "-s", session or PICOCLAW_SESSION],
-        capture_output=True, text=True, timeout=120,
+        [
+            PICOCLAW_BIN,
+            "agent",
+            "-m",
+            message,
+            "--model",
+            PICOCLAW_MODEL,
+            "-s",
+            session or PICOCLAW_SESSION,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
     )
     if result.returncode != 0:
         err = (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
@@ -315,12 +358,13 @@ def ask_picoclaw(message, session=None):
 
 # --- TTS ---
 
+
 def split_sentences(text):
-    parts = re.split(r'(?<=[.!?])\s+', text.strip())
+    parts = re.split(r"(?<=[.!?])\s+", text.strip())
     chunks = []
     for part in parts:
-        clean = re.sub(r'\*\*|__|\*|_|#{1,6}\s*|`{1,3}', '', part.strip())
-        clean = re.sub(r'^\s*[-*]\s+', '', clean).strip()
+        clean = re.sub(r"\*\*|__|\*|_|#{1,6}\s*|`{1,3}", "", part.strip())
+        clean = re.sub(r"^\s*[-*]\s+", "", clean).strip()
         if not clean:
             continue
         if chunks and len(chunks[-1]) < 40:
@@ -352,17 +396,27 @@ def tts_chunk(text):
 
 def play_audio_file(path):
     if shutil.which("mpg123") and path.endswith(".mp3"):
-        subprocess.run(["mpg123", "-q", "-a", OUTPUT_DEVICE, path])
+        subprocess.run(["mpg123", "-q", "-a", OUTPUT_DEVICE, path], check=False)
     elif shutil.which("aplay"):
         wav_path = path.replace(".mp3", ".wav")
         if path.endswith(".mp3") and shutil.which("ffmpeg"):
-            subprocess.run(["ffmpeg", "-y", "-i", path, wav_path],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", path, wav_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
             path = wav_path
-        subprocess.run(["aplay", "-D", OUTPUT_DEVICE, path],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(
+            ["aplay", "-D", OUTPUT_DEVICE, path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
     elif shutil.which("ffplay"):
-        subprocess.run(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path])
+        subprocess.run(
+            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path], check=False
+        )
 
 
 def speak_and_play(text):
@@ -387,7 +441,7 @@ def speak_and_play(text):
                     with open(path, "wb") as f:
                         f.write(mp3_data)
                     audio_queue.put(path)
-                except Exception as e:
+                except (requests.RequestException, RuntimeError, OSError) as e:
                     print(f"\n  TTS error on chunk {i}: {e}", flush=True)
             gen_done.set()
 
@@ -412,10 +466,12 @@ def speak(text):
 
 # --- Idle Chatter ---
 
+
 def get_idle_line():
     """Get a random idle chatter line."""
     try:
         from idle_chatter import get_idle_line as _get
+
         return _get()
     except ImportError:
         return None
@@ -425,6 +481,7 @@ def get_time_greeting():
     """Get a time-aware greeting."""
     try:
         from idle_chatter import get_time_greeting as _get
+
         return _get()
     except ImportError:
         return None
@@ -451,6 +508,7 @@ class IdleChatterTimer:
 
     def _loop(self):
         import random
+
         while not self._stop.is_set():
             wait = random.randint(IDLE_INTERVAL_MIN * 60, IDLE_INTERVAL_MAX * 60)
             # Wait, but break early if reset or stopped
@@ -467,15 +525,22 @@ class IdleChatterTimer:
                 if line:
                     try:
                         self._speak(line)
-                    except Exception as e:
+                    except (
+                        requests.RequestException,
+                        RuntimeError,
+                        OSError,
+                        subprocess.SubprocessError,
+                    ) as e:
                         print(f"Idle chatter error: {e}", flush=True)
 
 
 # --- Button Sounds ---
 
+
 def play_random_sound(directory):
     """Play a random WAV from a directory."""
     import glob as _glob
+
     sounds = _glob.glob(str(Path(directory) / "*.wav"))
     if sounds:
         with _audio_lock:
@@ -491,6 +556,7 @@ def play_indicator(name):
 
 
 # --- Conversation Turn ---
+
 
 def handle_turn(dev_idx, rate, session=None, stop_check=None):
     """One full conversation turn: record → transcribe → LLM → speak."""
@@ -518,7 +584,7 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
     print(" Transcribing...", end=" ", flush=True)
     try:
         text = transcribe("last_input.wav")
-    except Exception as e:
+    except (requests.RequestException, RuntimeError, OSError, ValueError) as e:
         print(f"error: {e}")
         return
     print(f'You: "{text}"')
@@ -530,7 +596,7 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
     print(" Thinking...", end=" ", flush=True)
     try:
         reply = ask_picoclaw(text, session=session)
-    except Exception as e:
+    except (subprocess.SubprocessError, OSError, RuntimeError) as e:
         print(f"error: {e}")
         return
     print(f'Flowey: "{reply}"')
@@ -542,11 +608,17 @@ def handle_turn(dev_idx, rate, session=None, stop_check=None):
     print(" Speaking...", flush=True)
     try:
         speak_and_play(reply)
-    except Exception as e:
+    except (
+        requests.RequestException,
+        RuntimeError,
+        OSError,
+        subprocess.SubprocessError,
+    ) as e:
         print(f" TTS error: {e}")
 
 
 # --- Input Modes ---
+
 
 def count_taps(button):
     """After a tap is detected, count additional taps within TAP_WINDOW."""
@@ -587,7 +659,12 @@ def run_gpio_mode(dev_idx, rate):
     if greeting:
         try:
             speak(greeting)
-        except Exception as e:
+        except (
+            requests.RequestException,
+            RuntimeError,
+            OSError,
+            subprocess.SubprocessError,
+        ) as e:
             print(f"Startup speak error: {e}")
 
     # Start idle chatter
@@ -641,8 +718,9 @@ def run_gpio_mode(dev_idx, rate):
 
         # --- Hold: still pressed after HOLD_THRESHOLD. Record now, stop on release. ---
         print("\n--- Recording (release to stop) ---")
-        handle_turn(dev_idx, rate, session=session,
-                    stop_check=lambda: not button.is_pressed)
+        handle_turn(
+            dev_idx, rate, session=session, stop_check=lambda: not button.is_pressed
+        )
         button.wait_for_release()
         print("\nReady.")
 
@@ -659,7 +737,12 @@ def run_keyboard_mode(dev_idx, rate):
     if greeting:
         try:
             speak(greeting)
-        except Exception as e:
+        except (
+            requests.RequestException,
+            RuntimeError,
+            OSError,
+            subprocess.SubprocessError,
+        ) as e:
             print(f"Startup speak error: {e}")
 
     # Start idle chatter
@@ -674,9 +757,9 @@ def run_keyboard_mode(dev_idx, rate):
 
         while True:
             key = sys.stdin.read(1)
-            if key in ('q', 'Q', '\x03'):
+            if key in ("q", "Q", "\x03"):
                 break
-            if key == ' ':
+            if key == " ":
                 if chatter:
                     chatter.reset()
                 termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
@@ -696,13 +779,18 @@ def has_gpio():
     """Check if we're running on a Pi with GPIO available."""
     try:
         from gpiozero import Button as GPIOButton
+        from gpiozero.exc import GPIOZeroError
+    except ImportError:
+        return False
+    try:
         GPIOButton(GPIO_BUTTON_PIN, pull_up=True).close()
         return True
-    except Exception:
+    except (GPIOZeroError, OSError, RuntimeError):
         return False
 
 
 # --- Main ---
+
 
 def main():
     validate_config()
@@ -713,7 +801,9 @@ def main():
     print(f"Input:  {dev_name} ({rate}Hz)")
     print(f"Output: {OUTPUT_DEVICE}")
     print(f"Model:  {PICOCLAW_MODEL}")
-    print(f"STT:    {STT_PROVIDER} ({ELEVENLABS_STT_MODEL if STT_PROVIDER == 'elevenlabs' else OPENAI_TRANSCRIBE_MODEL})")
+    print(
+        f"STT:    {STT_PROVIDER} ({ELEVENLABS_STT_MODEL if STT_PROVIDER == 'elevenlabs' else OPENAI_TRANSCRIBE_MODEL})"
+    )
     print(f"TTS:    {ELEVENLABS_MODEL_ID}")
     print()
 

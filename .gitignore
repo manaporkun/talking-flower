@@ -8,3 +8,4 @@ speak_tmp.mp3
 last_input.wav
 imgs/
 .DS_Store
+.ruff_cache/
