@@ -57,9 +57,14 @@ sudo systemctl start picoclaw-gateway talking-flower
 # On the Pi
 cd ~/talking-flower
 bash deploy.sh
+
+# Or automatically install changed systemd units and restart the service
+bash deploy.sh --restart
 ```
 
-Pulls latest from git and syncs character files to PicoClaw's workspace. Character changes take effect immediately. If `voice_assistant.py` changed, restart the service: `sudo systemctl restart talking-flower`.
+Pulls latest commits with `git pull --ff-only`, syncs character files to PicoClaw's workspace (and `idle_chatter.py` when the optional skill directory exists), automatically updates `voice-assistant/.venv` whenever `voice-assistant/requirements.txt` changes, and checks `systemd/talking-flower.service` and `systemd/picoclaw-gateway.service` against `/etc/systemd/system/` for unit drift.
+
+Character changes take effect immediately, and running `bash deploy.sh` without flags requires no `sudo`. If `voice_assistant.py` or a systemd unit changed, follow the printed `sudo` commands (including `sudo systemctl restart talking-flower`), or run `bash deploy.sh --restart` to install any changed systemd units, run `sudo systemctl daemon-reload`, and restart `talking-flower` automatically.
 
 ## Customizing the character
 
