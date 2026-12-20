@@ -565,6 +565,22 @@ def count_taps(button):
     return taps
 
 
+def _init_mode_startup(enable_idle_chatter):
+    """Play startup greeting and optionally start idle chatter."""
+    greeting = STARTUP_MESSAGE or get_time_greeting()
+    if greeting:
+        try:
+            speak(greeting)
+        except Exception as e:
+            print(f"Startup speak error: {e}")
+
+    chatter = None
+    if enable_idle_chatter:
+        chatter = IdleChatterTimer(speak)
+        chatter.start()
+    return chatter
+
+
 def run_gpio_mode(dev_idx, rate):
     """Use a physical button on GPIO with multi-press gestures.
 
@@ -582,19 +598,7 @@ def run_gpio_mode(dev_idx, rate):
     session = PICOCLAW_SESSION
     idle_chatter_on = IDLE_CHATTER
 
-    # Time-aware startup greeting
-    greeting = STARTUP_MESSAGE or get_time_greeting()
-    if greeting:
-        try:
-            speak(greeting)
-        except Exception as e:
-            print(f"Startup speak error: {e}")
-
-    # Start idle chatter
-    chatter = None
-    if idle_chatter_on:
-        chatter = IdleChatterTimer(speak)
-        chatter.start()
+    chatter = _init_mode_startup(idle_chatter_on)
 
     print("Ready.")
 
@@ -654,19 +658,7 @@ def run_keyboard_mode(dev_idx, rate):
 
     print("Keyboard mode: press SPACE to talk, 'q' to quit.\n")
 
-    # Time-aware startup greeting
-    greeting = STARTUP_MESSAGE or get_time_greeting()
-    if greeting:
-        try:
-            speak(greeting)
-        except Exception as e:
-            print(f"Startup speak error: {e}")
-
-    # Start idle chatter
-    chatter = None
-    if IDLE_CHATTER:
-        chatter = IdleChatterTimer(speak)
-        chatter.start()
+    chatter = _init_mode_startup(IDLE_CHATTER)
 
     old_settings = termios.tcgetattr(sys.stdin)
     try:
