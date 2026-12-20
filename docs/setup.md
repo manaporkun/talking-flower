@@ -83,6 +83,8 @@ All config in `voice-assistant/.env`:
 | `STT_PROVIDER` | `elevenlabs` | `elevenlabs` or `openai` |
 | `ELEVENLABS_MODEL_ID` | `eleven_v3` | TTS model |
 | `PICOCLAW_MODEL` | `kimi-turbo` | LLM model |
+| `OUTPUT_DEVICE` | `speaker` (auto if ALSA PCM exists, else `default`) | Explicit ALSA output PCM/device; overrides auto-detection. Configure `pcm.speaker` in `~/.asoundrc` per [Hardware Guide — ALSA Configuration](hardware.md#alsa-configuration-asoundrc) |
+| `OUTPUT_DEVICE_HINT` | *(unset)* | Optional substring matched against `aplay -l` (e.g. `USB`) when `OUTPUT_DEVICE` is unset and `pcm.speaker` is not configured |
 | `INPUT_MODE` | `auto` | `gpio`, `keyboard`, or `auto` |
 | `GPIO_BUTTON_PIN` | `17` | GPIO pin for the button |
 | `SILENCE_DURATION` | `1.5` | Seconds of silence before auto-stop |

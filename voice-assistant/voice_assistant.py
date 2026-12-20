@@ -34,7 +34,7 @@ OPENAI_TRANSCRIBE_LANGUAGE = os.getenv("OPENAI_TRANSCRIBE_LANGUAGE", "en")
 STT_PROVIDER = os.getenv("STT_PROVIDER", "elevenlabs")
 SAMPLE_RATE = int(os.getenv("SAMPLE_RATE", "16000"))
 INPUT_DEVICE_HINT = os.getenv("INPUT_DEVICE_HINT", "USB")
-OUTPUT_DEVICE_HINT = os.getenv("OUTPUT_DEVICE_HINT", "USB")
+OUTPUT_DEVICE_HINT = os.getenv("OUTPUT_DEVICE_HINT", "")
 
 PICOCLAW_BIN = os.getenv("PICOCLAW_BIN", os.path.expanduser("~/picoclaw"))
 PICOCLAW_MODEL = os.getenv("PICOCLAW_MODEL", "kimi-turbo")
@@ -88,10 +88,13 @@ def validate_config():
 
 def find_alsa_device_by_hint(hint, cmd="aplay"):
     """Find ALSA plughw device string by name hint. Survives reboots."""
+    if not hint or not hint.strip():
+        return None
+    needle = hint.strip().lower()
     try:
         result = subprocess.run([cmd, "-l"], capture_output=True, text=True)
         for line in result.stdout.split("\n"):
-            if "card" in line and hint.lower() in line.lower():
+            if "card " in line and "device " in line and needle in line.lower():
                 card = line.split("card ")[1].split(":")[0].strip()
                 device = line.split("device ")[1].split(":")[0].strip()
                 return f"plughw:{card},{device}"
@@ -100,12 +103,66 @@ def find_alsa_device_by_hint(hint, cmd="aplay"):
     return None
 
 
+def has_alsa_pcm(pcm_name, cmd="aplay"):
+    """Return True if an ALSA PCM name is listed by `aplay -L`."""
+    if not pcm_name or not pcm_name.strip():
+        return False
+    target = pcm_name.strip()
+    try:
+        result = subprocess.run([cmd, "-L"], capture_output=True, text=True)
+        if result.returncode != 0:
+            return False
+        for line in result.stdout.splitlines():
+            if line and not line[0].isspace() and line.strip() == target:
+                return True
+    except Exception as e:
+        print(f"ALSA PCM probe failed ({cmd}): {e}", file=sys.stderr)
+    return False
+
+
+def resolve_output_device_with_source():
+    """Resolve the ALSA output device and return (device, source).
+
+    Precedence:
+    1. Explicit non-empty OUTPUT_DEVICE environment variable
+    2. ALSA 'speaker' PCM if configured (e.g. ~/.asoundrc softvol/mono dmix)
+    3. Non-empty OUTPUT_DEVICE_HINT matched against `aplay -l`
+    4. Fallback to 'default'
+    """
+    explicit = os.getenv("OUTPUT_DEVICE", "").strip()
+    if explicit:
+        return explicit, "OUTPUT_DEVICE env"
+    if has_alsa_pcm("speaker", cmd="aplay"):
+        return "speaker", "ALSA speaker PCM"
+    hint = OUTPUT_DEVICE_HINT.strip()
+    if hint:
+        dev = find_alsa_device_by_hint(hint, cmd="aplay")
+        if dev:
+            return dev, f"OUTPUT_DEVICE_HINT={hint!r}"
+    return "default", "fallback default"
+
+
 def resolve_output_device():
-    """Find the ALSA output device by hint, falling back to default."""
-    dev = find_alsa_device_by_hint(OUTPUT_DEVICE_HINT, cmd="aplay")
-    if dev:
-        return dev
-    return os.getenv("OUTPUT_DEVICE", "default")
+    """Resolve the ALSA output device name."""
+    device, _ = resolve_output_device_with_source()
+    return device
+
+
+def get_output_device_warning(device, source):
+    """Return an actionable startup warning if output routing may distort audio."""
+    if device.startswith("plughw:"):
+        return (
+            f"Output device '{device}' (from {source}) bypasses the ALSA 'speaker' PCM "
+            "(softvol/mono dmix), which can cause clipping or crackling on MAX98357A hardware. "
+            "Configure pcm.speaker in ~/.asoundrc (see docs/hardware.md) or set OUTPUT_DEVICE=speaker."
+        )
+    if device == "default" and find_alsa_device_by_hint("max98357a", cmd="aplay"):
+        return (
+            "MAX98357A hardware detected, but ALSA 'speaker' PCM is not configured. "
+            "Falling back to 'default' may cause clipping or crackling. "
+            "Configure pcm.speaker in ~/.asoundrc (see docs/hardware.md)."
+        )
+    return None
 
 
 def resolve_input_device():
@@ -133,7 +190,7 @@ def find_working_rate(device_idx):
     raise RuntimeError("No supported sample rate found")
 
 
-OUTPUT_DEVICE = resolve_output_device()
+OUTPUT_DEVICE, OUTPUT_DEVICE_SOURCE = resolve_output_device_with_source()
 
 
 # --- Recording ---
@@ -711,7 +768,10 @@ def main():
 
     print("=== Talking Flower Voice Assistant ===")
     print(f"Input:  {dev_name} ({rate}Hz)")
-    print(f"Output: {OUTPUT_DEVICE}")
+    print(f"Output: {OUTPUT_DEVICE} ({OUTPUT_DEVICE_SOURCE})")
+    output_warning = get_output_device_warning(OUTPUT_DEVICE, OUTPUT_DEVICE_SOURCE)
+    if output_warning:
+        print(f"Warning: {output_warning}", file=sys.stderr)
     print(f"Model:  {PICOCLAW_MODEL}")
     print(f"STT:    {STT_PROVIDER} ({ELEVENLABS_STT_MODEL if STT_PROVIDER == 'elevenlabs' else OPENAI_TRANSCRIBE_MODEL})")
     print(f"TTS:    {ELEVENLABS_MODEL_ID}")
